@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#10141c">
+  <title>image-drop</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f8cff'/%3E%3Cpath d='M16 7v12m0 0l-5-5m5 5l5-5M9 24h14' stroke='white' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+
+  <dialog id="rename-dialog" class="dlg">
+    <form id="rename-form" method="dialog">
+      <h3>Rename this device</h3>
+      <input id="rename-input" type="text" maxlength="40" aria-label="Device name">
+      <div class="dlg-actions">
+        <button id="rename-cancel" class="btn" type="button">Cancel</button>
+        <button class="btn primary" type="submit" value="save">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Join screen -->
+  <main id="join-view" class="join-view" hidden>
+    <form id="join-form" class="card join-card" autocomplete="off">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <h1>image-drop</h1>
+      </div>
+      <p class="muted">Transfer photos, videos and files to other devices on this Wi-Fi.</p>
+      <label class="field">
+        <span>This device's name</span>
+        <input id="join-name" name="name" type="text" maxlength="40" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>Room PIN <em class="muted">(shown on the host PC)</em></span>
+        <input id="join-pin" name="pin" type="text" inputmode="numeric" autocomplete="one-time-code"
+               pattern="[0-9]*" maxlength="6" placeholder="••••••" required>
+      </label>
+      <p id="join-error" class="error" role="alert" hidden></p>
+      <button id="join-submit" class="btn primary wide" type="submit">Join the room</button>
+      <p class="muted small">You must be on the same Wi-Fi network as the host PC.</p>
+    </form>
+  </main>
+
+  <!-- Main app -->
+  <div id="app-view" hidden>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">image-drop</span>
+      </div>
+      <div class="topbar-right">
+        <span id="online-pill" class="pill" title="Devices online"></span>
+        <button id="rename-btn" class="btn ghost small" type="button" title="Rename this device">
+          <span id="my-name"></span> <span aria-hidden="true">✎</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <!-- Host panel -->
+      <section id="host-panel" class="card host-panel" hidden>
+        <div class="host-qr">
+          <img id="host-qr-img" alt="QR code to join this room" width="180" height="180">
+        </div>
+        <div class="host-info">
+          <h2>Hosting this room</h2>
+          <p class="muted">Scan the QR or open the URL on any device on this Wi-Fi, then enter the PIN.</p>
+          <div class="room-line">
+            <span class="label">URL</span>
+            <code id="host-url"></code>
+          </div>
+          <div class="room-line">
+            <span class="label">PIN</span>
+            <code id="host-pin" class="pin"></code>
+          </div>
+          <p class="muted small">The PIN changes every time the server restarts.</p>
+        </div>
+      </section>
+
+      <!-- Send -->
+      <section class="card">
+        <h2>Send files</h2>
+        <div id="dropzone" class="dropzone" tabindex="0" role="button"
+             aria-label="Choose files to send, or drop them here">
+          <div class="dz-icon" aria-hidden="true">↑</div>
+          <p><strong>Drop files here</strong> or <span class="link">browse</span></p>
+          <p class="muted small">Photos, videos, or any file type</p>
+        </div>
+        <div class="dz-actions">
+          <button id="pick-files" class="btn" type="button">Choose files</button>
+          <button id="pick-camera" class="btn" type="button">Camera / Photos</button>
+        </div>
+        <input id="input-files" type="file" multiple hidden>
+        <input id="input-camera" type="file" accept="image/*,video/*" hidden>
+
+        <ul id="selected-files" class="selected-files" hidden></ul>
+
+        <div class="recipients">
+          <div class="section-head">
+            <h3>Send to</h3>
+            <span id="recipients-hint" class="muted small"></span>
+          </div>
+          <ul id="recipient-list" class="recipient-list"></ul>
+        </div>
+
+        <label class="field compact">
+          <span>Message <em class="muted">(optional)</em></span>
+          <input id="message" type="text" maxlength="280" placeholder="e.g. holiday photos">
+        </label>
+
+        <div id="upload-progress" class="progress" hidden>
+          <div id="upload-progress-bar" class="progress-bar"></div>
+        </div>
+        <button id="cancel-upload" class="btn ghost small" type="button" hidden>Cancel upload</button>
+        <button id="send-btn" class="btn primary wide" type="button" disabled>Send</button>
+      </section>
+
+      <!-- Incoming -->
+      <section class="card">
+        <div class="section-head">
+          <h2>Incoming</h2>
+          <span id="incoming-count" class="pill subtle" hidden></span>
+        </div>
+        <p id="incoming-empty" class="muted empty">Nothing waiting for you.</p>
+        <ul id="incoming-list" class="transfer-list" aria-live="polite"></ul>
+      </section>
+
+      <!-- Outgoing -->
+      <section class="card">
+        <div class="section-head">
+          <h2>Sent</h2>
+          <span id="outgoing-count" class="pill subtle" hidden></span>
+        </div>
+        <p id="outgoing-empty" class="muted empty">No active sends.</p>
+        <ul id="outgoing-list" class="transfer-list" aria-live="polite"></ul>
+      </section>
+
+      <!-- History -->
+      <section class="card">
+        <button id="history-toggle" class="collapse-btn" type="button" aria-expanded="false">
+          <span>History</span>
+          <span class="chev" aria-hidden="true">▾</span>
+        </button>
+        <div id="history-body" hidden>
+          <p id="history-empty" class="muted empty">Nothing here yet.</p>
+          <ul id="history-list" class="history-list"></ul>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,804 @@
+"use strict";
+
+/* image-drop front-end. No dependencies, no innerHTML with user data. */
+
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  me: null,
+  devices: [],
+  incoming: [],
+  outgoing: [],
+  history: [],
+  room: null,
+  serverOffset: 0, // seconds: server_now - client_now
+  selectedFiles: [],
+  sending: false,
+  failures: 0,
+  signatures: {},
+  pollTimer: null,
+  countdownTimer: null,
+  lastStore: {},
+};
+
+class AuthError extends Error {}
+
+/* -- tiny DOM helpers ---------------------------------------------------- */
+
+function el(tag, props = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (key === "class") node.className = value;
+    else if (key === "text") node.textContent = value;
+    else if (key.startsWith("on") && typeof value === "function") {
+      node.addEventListener(key.slice(2), value);
+    } else if (value !== null && value !== undefined) {
+      node.setAttribute(key, value);
+    }
+  }
+  for (const child of [].concat(children)) {
+    if (child === null || child === undefined) continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+function clear(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function toast(message, kind = "") {
+  const box = el("div", { class: `toast ${kind}`.trim(), text: message });
+  $("toasts").append(box);
+  setTimeout(() => box.remove(), 3600);
+}
+
+/* -- formatting ---------------------------------------------------------- */
+
+function fmtBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = n / 1024;
+  let i = 0;
+  while (value >= 1024 && i < units.length - 1) { value /= 1024; i += 1; }
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[i]}`;
+}
+
+function serverNow() {
+  return Date.now() / 1000 + state.serverOffset;
+}
+
+function timeLeft(expiresAt) {
+  const seconds = Math.max(0, Math.round(Number(expiresAt) - serverNow()));
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function fmtAgo(epochSeconds) {
+  const seconds = Math.max(0, Math.round(serverNow() - Number(epochSeconds)));
+  if (seconds < 60) return `${seconds}s ago`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
+  return `${Math.floor(seconds / 86400)}d ago`;
+}
+
+const STATUS_LABEL = {
+  pending: "Waiting for acceptance",
+  accepted: "Accepted",
+  declined: "Declined",
+  downloaded: "Downloaded",
+  expired: "Expired",
+  failed: "Failed",
+  canceled: "Canceled",
+};
+
+function statusChip(status) {
+  return el("span", { class: `status-chip ${status}`, text: STATUS_LABEL[status] || status });
+}
+
+const INLINE_IMAGES = new Set([
+  "image/jpeg", "image/png", "image/gif", "image/webp", "image/avif", "image/bmp",
+]);
+
+function isPreviewableImage(mime) {
+  return INLINE_IMAGES.has((mime || "").toLowerCase());
+}
+
+function isPreviewableVideo(mime) {
+  return (mime || "").toLowerCase().startsWith("video/");
+}
+
+function fileKind(mime, name) {
+  const m = (mime || "").toLowerCase();
+  if (isPreviewableImage(m)) return "image";
+  if (isPreviewableVideo(m)) return "video";
+  if (m.startsWith("audio/")) return "audio";
+  const ext = (name || "").split(".").pop().slice(0, 4).toUpperCase();
+  return ext && ext !== name.toUpperCase() ? ext : "FILE";
+}
+
+function isPlayable(mime) {
+  const m = (mime || "").toLowerCase();
+  return INLINE_IMAGES.has(m) || m.startsWith("video/") || m.startsWith("audio/");
+}
+
+function downloadUrl(transferId, inline = false) {
+  return `/api/transfers/${encodeURIComponent(transferId)}/download${inline ? "?inline=1" : ""}`;
+}
+
+/* -- API ----------------------------------------------------------------- */
+
+async function api(path, options = {}, allowAuthRedirect = true) {
+  let response;
+  try {
+    response = await fetch(path, { credentials: "same-origin", ...options });
+  } catch (error) {
+    throw new Error("Cannot reach the server. Is the host PC awake?");
+  }
+  if (response.status === 401) {
+    if (allowAuthRedirect) showJoin();
+    throw new AuthError("Not joined");
+  }
+  let body = null;
+  const type = response.headers.get("content-type") || "";
+  if (type.includes("application/json")) body = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(body && body.detail ? body.detail : `Request failed (${response.status})`);
+  }
+  return body;
+}
+
+async function postJSON(path, payload) {
+  return api(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+/* -- screens ------------------------------------------------------------- */
+
+function showJoin(message = "") {
+  clearInterval(state.pollTimer);
+  state.pollTimer = null;
+  $("app-view").hidden = true;
+  $("join-view").hidden = false;
+  const err = $("join-error");
+  if (message) { err.textContent = message; err.hidden = false; }
+  else err.hidden = true;
+  const nameInput = $("join-name");
+  if (!nameInput.value) nameInput.value = storedName();
+  if (nameInput.value) $("join-pin").focus();
+  else nameInput.focus();
+}
+
+function showApp() {
+  $("join-view").hidden = true;
+  $("app-view").hidden = false;
+}
+
+function startApp(data) {
+  showApp();
+  applyState(data);
+  if (!state.pollTimer) {
+    state.pollTimer = setInterval(poll, 2000);
+  }
+  if (!state.countdownTimer) {
+    state.countdownTimer = setInterval(updateCountdowns, 1000);
+  }
+}
+
+/* -- naming -------------------------------------------------------------- */
+
+function detectBaseName() {
+  const ua = navigator.userAgent || "";
+  let base = "Device";
+  if (/iPhone/i.test(ua)) base = "iPhone";
+  else if (/iPad/i.test(ua)) base = "iPad";
+  else if (/Android/i.test(ua)) base = /Tablet|SM-T|Nexus 7|Nexus 9/i.test(ua) ? "Android tablet" : "Android phone";
+  else if (/Windows/i.test(ua)) base = "Windows PC";
+  else if (/Macintosh|Mac OS X/i.test(ua)) base = "Mac";
+  else if (/Linux/i.test(ua)) base = "Linux device";
+  return base;
+}
+
+function randomCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let out = "";
+  const values = new Uint32Array(2);
+  (crypto.getRandomValues ? crypto.getRandomValues(values) : values.fill(Math.random() * 1e9));
+  for (const value of values) out += chars[value % chars.length];
+  return out;
+}
+
+function storedName() {
+  try {
+    const saved = localStorage.getItem("imagedrop.name");
+    if (saved && saved.trim()) return saved.trim();
+  } catch (_) { /* storage unavailable */ }
+  return `${detectBaseName()} ${randomCode()}`;
+}
+
+function rememberName(name) {
+  try { localStorage.setItem("imagedrop.name", name); } catch (_) { /* ignore */ }
+}
+
+/* -- state --------------------------------------------------------------- */
+
+function applyState(data) {
+  state.me = data.me;
+  state.devices = data.devices || [];
+  state.incoming = data.incoming || [];
+  state.outgoing = data.outgoing || [];
+  state.history = data.history || [];
+  state.room = data.room || null;
+  state.serverOffset = Number(data.server_now) - Date.now() / 1000;
+
+  $("my-name").textContent = state.me.name;
+  $("rename-btn").title = `Rename "${state.me.name}"`;
+
+  const onlineCount = state.devices.filter((d) => d.online).length;
+  $("online-pill").textContent = `${onlineCount} online`;
+  $("online-pill").classList.remove("bad");
+
+  renderHostPanel();
+  renderRecipients();
+  renderIncoming();
+  renderOutgoing();
+  renderHistory();
+  updateCountdowns();
+  updateSendState();
+}
+
+async function poll() {
+  if (document.hidden) return;
+  try {
+    const data = await api("/api/state");
+    state.failures = 0;
+    applyState(data);
+  } catch (error) {
+    if (error instanceof AuthError) return;
+    state.failures += 1;
+    if (state.failures >= 2) {
+      $("online-pill").textContent = "connection lost";
+      $("online-pill").classList.add("bad");
+    }
+  }
+}
+
+/* -- host panel ---------------------------------------------------------- */
+
+function renderHostPanel() {
+  const panel = $("host-panel");
+  if (!state.room) { panel.hidden = true; return; }
+  panel.hidden = false;
+  const sig = `${state.room.pin}|${state.room.url}`;
+  if (state.signatures.host !== sig) {
+    state.signatures.host = sig;
+    $("host-pin").textContent = state.room.pin;
+    $("host-url").textContent = state.room.url;
+    const qrSrc = state.room.qr || "/api/qr";
+    $("host-qr-img").src = `${qrSrc}?pin=${encodeURIComponent(state.room.pin)}`;
+  }
+}
+
+/* -- recipients ---------------------------------------------------------- */
+
+function renderRecipients() {
+  const others = state.devices
+    .filter((d) => d.online && !d.is_self)
+    .sort((a, b) => (b.is_host - a.is_host) || a.name.localeCompare(b.name));
+  const sig = JSON.stringify(others.map((d) => [d.id, d.name, d.is_host]));
+  if (state.signatures.recipients === sig) return;
+  state.signatures.recipients = sig;
+
+  const list = $("recipient-list");
+  const checked = new Set(
+    Array.from(list.querySelectorAll("input:checked")).map((input) => input.value)
+  );
+  clear(list);
+
+  $("recipients-hint").textContent = others.length ? "" : "No other devices online yet";
+
+  for (const device of others) {
+    const input = el("input", { type: "checkbox", value: device.id });
+    input.checked = checked.has(device.id);
+    input.addEventListener("change", updateSendState);
+    const label = el("label", {}, [
+      input,
+      el("span", { class: "device-icon", text: device.is_host ? "▣" : "•" }),
+      el("span", { class: "rname", text: device.name, title: device.name }),
+      device.is_host ? el("span", { class: "host-tag", text: "host" }) : null,
+    ]);
+    list.append(el("li", {}, [label]));
+  }
+  updateSendState();
+}
+
+function chosenRecipients() {
+  return Array.from($("recipient-list").querySelectorAll("input:checked"))
+    .map((input) => input.value);
+}
+
+/* -- incoming ------------------------------------------------------------ */
+
+function renderIncoming() {
+  const sig = JSON.stringify(state.incoming);
+  const list = $("incoming-list");
+  const empty = $("incoming-empty");
+  const count = $("incoming-count");
+
+  count.textContent = String(state.incoming.length);
+  count.hidden = state.incoming.length === 0;
+  empty.hidden = state.incoming.length > 0;
+  if (state.signatures.incoming === sig) return;
+  state.signatures.incoming = sig;
+  clear(list);
+
+  for (const item of state.incoming) list.append(incomingCard(item));
+}
+
+function incomingCard(item) {
+  const file = item.file;
+  const kind = fileKind(file.mime, file.name);
+  const card = el("li", { class: "transfer" });
+
+  let thumb;
+  if (item.status !== "expired" && state.me) {
+    if (kind === "image") {
+      thumb = el("img", {
+        class: "thumb", loading: "lazy", alt: "",
+        src: downloadUrl(item.id, true),
+      });
+    } else if (kind === "video") {
+      thumb = el("video", {
+        class: "thumb", muted: "", playsinline: "", preload: "metadata",
+        src: `${downloadUrl(item.id, true)}#t=0.1`,
+      });
+    } else {
+      thumb = el("div", { class: "thumb" }, [el("span", { class: "filetype", text: kind })]);
+    }
+  } else {
+    thumb = el("div", { class: "thumb" }, [el("span", { class: "filetype", text: kind })]);
+  }
+  const meta = el("span", { class: "meta" }, [
+    "from ", item.peer.name, " · ", fmtBytes(file.size), " · ",
+    "expires in ", el("span", { "data-expires": String(item.expires_at), text: timeLeft(item.expires_at) }),
+  ]);
+
+  const head = el("div", { class: "transfer-head" }, [
+    thumb,
+    el("div", { class: "transfer-title" }, [
+      el("span", { class: "name", text: file.name, title: file.name }),
+      meta,
+    ]),
+    statusChip(item.status),
+  ]);
+
+  card.append(head);
+
+  if (item.message) card.append(el("div", { class: "transfer-msg", text: item.message }));
+
+  const actions = el("div", { class: "transfer-actions" });
+  if (item.status === "pending") {
+    const acceptBtn = el("button", { class: "btn primary small", type: "button", text: "Accept" });
+    acceptBtn.addEventListener("click", () => act(acceptBtn, `/api/transfers/${item.id}/accept`, "Accepted"));
+    const declineBtn = el("button", { class: "btn danger small", type: "button", text: "Decline" });
+    declineBtn.addEventListener("click", () =>
+      act(declineBtn, `/api/transfers/${item.id}/decline`, "Declined",
+        "Decline this transfer? The sender will be told and the file will be deleted.")
+    );
+    actions.append(acceptBtn, declineBtn);
+  } else if (item.status === "accepted") {
+    actions.append(el("a", {
+      class: "btn primary small", href: downloadUrl(item.id),
+      target: "_blank", rel: "noopener", text: "Download",
+    }));
+  }
+
+  if (isPlayable(file.mime) && item.status !== "expired") {
+    actions.append(el("a", {
+      class: "btn ghost small", href: downloadUrl(item.id, true),
+      target: "_blank", rel: "noopener", text: "Preview",
+    }));
+  }
+
+  if (actions.childNodes.length) card.append(actions);
+  return card;
+}
+
+async function act(button, path, successMessage, confirmMessage = "") {
+  if (confirmMessage && !window.confirm(confirmMessage)) return;
+  button.disabled = true;
+  try {
+    await postJSON(path, {});
+    toast(successMessage, "good");
+    await refreshNow();
+  } catch (error) {
+    if (!(error instanceof AuthError)) toast(error.message, "bad");
+    button.disabled = false;
+  }
+}
+
+/* -- outgoing ------------------------------------------------------------ */
+
+function renderOutgoing() {
+  const sig = JSON.stringify(state.outgoing);
+  const list = $("outgoing-list");
+  const empty = $("outgoing-empty");
+  const count = $("outgoing-count");
+
+  count.textContent = String(state.outgoing.length);
+  count.hidden = state.outgoing.length === 0;
+  empty.hidden = state.outgoing.length > 0;
+  if (state.signatures.outgoing === sig) return;
+  state.signatures.outgoing = sig;
+  clear(list);
+
+  for (const item of state.outgoing) list.append(outgoingCard(item));
+}
+
+function outgoingCard(item) {
+  const file = item.file;
+  const card = el("li", { class: "transfer" });
+  const head = el("div", { class: "transfer-head" }, [
+    el("div", { class: "thumb" }, [el("span", { class: "filetype", text: fileKind(file.mime, file.name) })]),
+    el("div", { class: "transfer-title" }, [
+      el("span", { class: "name", text: file.name, title: file.name }),
+      el("span", { class: "meta" }, ["to ", item.peer.name, " · ", fmtBytes(file.size), " · ", "expires in ", el("span", { "data-expires": String(item.expires_at), text: timeLeft(item.expires_at) })]),
+    ]),
+    statusChip(item.status),
+  ]);
+  card.append(head);
+  if (item.message) card.append(el("div", { class: "transfer-msg", text: item.message }));
+
+  if (item.status === "pending" || item.status === "accepted") {
+    const cancelBtn = el("button", { class: "btn danger small", type: "button", text: "Cancel" });
+    cancelBtn.addEventListener("click", () =>
+      act(cancelBtn, `/api/transfers/${item.id}/cancel`, "Canceled",
+        "Cancel this send? The staged file will be deleted.")
+    );
+    card.append(el("div", { class: "transfer-actions" }, [cancelBtn]));
+  }
+  return card;
+}
+
+/* -- history ------------------------------------------------------------- */
+
+function renderHistory() {
+  const sig = JSON.stringify(state.history);
+  const list = $("history-list");
+  const empty = $("history-empty");
+  empty.hidden = state.history.length > 0;
+  if (state.signatures.history === sig) return;
+  state.signatures.history = sig;
+  clear(list);
+
+  const recent = state.history.slice(0, 30);
+  for (const item of recent) {
+    const arrow = item.direction === "in" ? "↓" : "↑";
+    const peer = item.direction === "in" ? `from ${item.peer.name}` : `to ${item.peer.name}`;
+    const row = [
+      el("span", { class: "hname", text: `${arrow} ${item.file.name}` }),
+      el("span", { class: "muted small", text: `${peer} · ${STATUS_LABEL[item.status] || item.status}` }),
+      el("span", { class: "htime", text: fmtAgo(item.resolved_at || item.created_at) }),
+    ];
+    list.append(el("li", {}, row));
+  }
+}
+
+/* -- countdowns ---------------------------------------------------------- */
+
+function updateCountdowns() {
+  for (const node of document.querySelectorAll("[data-expires]")) {
+    const expires = Number(node.getAttribute("data-expires"));
+    const text = timeLeft(expires);
+    if (node.textContent !== text) node.textContent = text;
+  }
+}
+
+/* -- file selection ------------------------------------------------------ */
+
+function addFiles(fileList) {
+  for (const file of Array.from(fileList || [])) {
+    if (!file) continue;
+    const duplicate = state.selectedFiles.some(
+      (entry) => entry.file.name === file.name && entry.file.size === file.size && entry.file.lastModified === file.lastModified
+    );
+    if (!duplicate) state.selectedFiles.push({ file });
+  }
+  renderSelectedFiles();
+}
+
+function renderSelectedFiles() {
+  const list = $("selected-files");
+  clear(list);
+  list.hidden = state.selectedFiles.length === 0;
+
+  state.selectedFiles.forEach((entry, index) => {
+    const remove = el("button", {
+      class: "icon-btn", type: "button", title: "Remove", "aria-label": `Remove ${entry.file.name}`,
+      text: "✕",
+    });
+    remove.addEventListener("click", () => {
+      state.selectedFiles.splice(index, 1);
+      renderSelectedFiles();
+    });
+    list.append(el("li", {}, [
+      el("span", { class: "fname", text: entry.file.name, title: entry.file.name }),
+      el("span", { class: "fsize", text: fmtBytes(entry.file.size) }),
+      remove,
+    ]));
+  });
+  updateSendState();
+}
+
+function updateSendState() {
+  const hasFiles = state.selectedFiles.length > 0;
+  const hasRecipients = chosenRecipients().length > 0;
+  const button = $("send-btn");
+  button.disabled = state.sending || !hasFiles || !hasRecipients;
+  if (state.sending) button.textContent = "Sending…";
+  else if (hasFiles) {
+    const count = state.selectedFiles.length;
+    button.textContent = `Send ${count} file${count === 1 ? "" : "s"}`;
+  } else button.textContent = "Send";
+}
+
+/* -- sending ------------------------------------------------------------- */
+
+let activeUpload = null;
+
+function setUploading(active) {
+  state.sending = active;
+  $("upload-progress").hidden = !active;
+  $("cancel-upload").hidden = !active;
+  if (!active) $("upload-progress-bar").style.width = "0%";
+  updateSendState();
+}
+
+function sendFiles() {
+  if (state.sending) return;
+  if (!state.selectedFiles.length) { toast("Pick at least one file", "bad"); return; }
+
+  const online = new Set(
+    state.devices.filter((d) => d.online && !d.is_self).map((d) => d.id)
+  );
+  const recipients = chosenRecipients().filter((id) => online.has(id));
+  if (!recipients.length) {
+    toast("Those devices are offline now — pick another", "bad");
+    return;
+  }
+
+  const form = new FormData();
+  for (const entry of state.selectedFiles) form.append("files", entry.file, entry.file.name);
+  form.append("recipients", JSON.stringify(recipients));
+  form.append("message", $("message").value.trim());
+
+  const bar = $("upload-progress-bar");
+  bar.style.width = "0%";
+  setUploading(true);
+
+  const xhr = new XMLHttpRequest();
+  activeUpload = xhr;
+  xhr.open("POST", "/api/send");
+  xhr.upload.onprogress = (event) => {
+    if (event.lengthComputable) {
+      bar.style.width = `${Math.round((event.loaded / event.total) * 100)}%`;
+    }
+  };
+  const finish = () => {
+    if (activeUpload !== xhr) return false;
+    activeUpload = null;
+    setUploading(false);
+    return true;
+  };
+  xhr.onload = () => {
+    if (!finish()) return;
+    let body = null;
+    try { body = JSON.parse(xhr.responseText); } catch (_) { /* not JSON */ }
+    if (xhr.status === 200 && body) {
+      const targetCount = recipients.length;
+      toast(`Sent ${body.files.length} file${body.files.length === 1 ? "" : "s"} to ${targetCount} device${targetCount === 1 ? "" : "s"}`, "good");
+      state.selectedFiles = [];
+      $("message").value = "";
+      $("input-files").value = "";
+      $("input-camera").value = "";
+      renderSelectedFiles();
+      refreshNow();
+    } else if (xhr.status === 401) {
+      showJoin("Your session expired — enter the PIN to rejoin.");
+    } else {
+      toast((body && body.detail) || `Upload failed (${xhr.status})`, "bad");
+    }
+  };
+  xhr.onerror = () => {
+    if (!finish()) return;
+    toast("Upload failed — connection lost", "bad");
+  };
+  xhr.onabort = () => {
+    if (!finish()) return;
+    toast("Upload canceled");
+  };
+  xhr.ontimeout = () => {
+    if (!finish()) return;
+    toast("Upload timed out", "bad");
+  };
+  xhr.send(form);
+}
+
+async function refreshNow() {
+  try {
+    const data = await api("/api/state");
+    applyState(data);
+  } catch (error) {
+    if (!(error instanceof AuthError)) console.warn(error);
+  }
+}
+
+/* -- rename dialog ------------------------------------------------------- */
+
+function openRename() {
+  const dialog = $("rename-dialog");
+  $("rename-input").value = state.me ? state.me.name : storedName();
+  if (typeof dialog.showModal === "function") dialog.showModal();
+  else {
+    const name = prompt("Rename this device", $("rename-input").value);
+    if (name) doRename(name);
+  }
+  $("rename-input").focus();
+  $("rename-input").select();
+}
+
+async function doRename(rawName) {
+  const name = (rawName || "").trim();
+  if (!name || !state.me) return;
+  try {
+    await postJSON("/api/device/rename", { name });
+    state.me.name = name;
+    $("my-name").textContent = name;
+    rememberName(name);
+    toast("Device renamed", "good");
+    refreshNow();
+  } catch (error) {
+    if (!(error instanceof AuthError)) toast(error.message, "bad");
+  }
+}
+
+/* -- boot ---------------------------------------------------------------- */
+
+async function boot() {
+  $("join-name").value = storedName();
+
+  $("join-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const name = $("join-name").value.trim() || storedName();
+    const pin = $("join-pin").value.trim();
+    const button = $("join-submit");
+    $("join-error").hidden = true;
+    button.disabled = true;
+    button.textContent = "Joining…";
+    try {
+      const response = await fetch("/api/join", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin, name }),
+      });
+      const body = await response.json().catch(() => null);
+      if (!response.ok) throw new Error((body && body.detail) || "Could not join");
+      rememberName(name);
+      $("join-pin").value = "";
+      const data = await api("/api/state");
+      startApp(data);
+    } catch (error) {
+      const err = $("join-error");
+      err.textContent = error.message;
+      err.hidden = false;
+      $("join-pin").select();
+    } finally {
+      button.disabled = false;
+      button.textContent = "Join the room";
+    }
+  });
+
+  // Host one-time link: /?host=TOKEN
+  const params = new URLSearchParams(location.search);
+  const hostToken = params.get("host");
+  let joinMessage = "";
+  if (hostToken) {
+    try {
+      const response = await fetch("/api/join-host", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: hostToken }),
+      });
+      if (response.ok) {
+        history.replaceState(null, "", location.pathname);
+      } else {
+        joinMessage = "That host link is no longer valid — use the room PIN instead.";
+      }
+    } catch (_) {
+      joinMessage = "Could not reach the host PC.";
+    }
+  }
+
+  // Existing session?
+  try {
+    const data = await api("/api/state", {}, false);
+    startApp(data);
+  } catch (error) {
+    showJoin(error instanceof AuthError ? joinMessage : error.message);
+  }
+
+  // Wire up UI
+  $("rename-btn").addEventListener("click", openRename);
+  $("rename-cancel").addEventListener("click", () => $("rename-dialog").close());
+  $("rename-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    doRename($("rename-input").value);
+    $("rename-dialog").close();
+  });
+
+  const dropzone = $("dropzone");
+  dropzone.addEventListener("click", () => $("input-files").click());
+  dropzone.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      $("input-files").click();
+    }
+  });
+  for (const type of ["dragenter", "dragover"]) {
+    dropzone.addEventListener(type, (event) => {
+      event.preventDefault();
+      dropzone.classList.add("drag");
+    });
+  }
+  for (const type of ["dragleave", "drop"]) {
+    dropzone.addEventListener(type, (event) => {
+      event.preventDefault();
+      dropzone.classList.remove("drag");
+    });
+  }
+  dropzone.addEventListener("drop", (event) => {
+    if (event.dataTransfer && event.dataTransfer.files) addFiles(event.dataTransfer.files);
+  });
+
+  $("pick-files").addEventListener("click", () => $("input-files").click());
+  $("pick-camera").addEventListener("click", () => $("input-camera").click());
+  $("input-files").addEventListener("change", (event) => {
+    addFiles(event.target.files);
+    event.target.value = "";
+  });
+  $("input-camera").addEventListener("change", (event) => {
+    addFiles(event.target.files);
+    event.target.value = "";
+  });
+
+  $("send-btn").addEventListener("click", sendFiles);
+  $("cancel-upload").addEventListener("click", () => {
+    if (activeUpload) activeUpload.abort();
+  });
+
+  // Dropping a file anywhere outside the zone must not navigate the page.
+  for (const type of ["dragover", "drop"]) {
+    document.addEventListener(type, (event) => event.preventDefault());
+  }
+
+  $("history-toggle").addEventListener("click", () => {
+    const button = $("history-toggle");
+    const open = button.getAttribute("aria-expanded") === "true";
+    button.setAttribute("aria-expanded", open ? "false" : "true");
+    $("history-body").hidden = open;
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshNow();
+  });
+
+}
+
+document.addEventListener("DOMContentLoaded", boot);
