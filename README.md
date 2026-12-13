@@ -21,16 +21,21 @@ then downloads. Nothing touches the internet.
 
 ## Setup (first time)
 
+Download the project (or use **Code → Download ZIP** on GitHub and unzip it),
+then open PowerShell:
+
 ```powershell
-cd C:\Users\samis\image-drop
+git clone https://github.com/samisaqan-hue/File-Sender.git
+cd File-Sender
 python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 ```
 
 ## Run
 
+From the project folder:
+
 ```powershell
-cd C:\Users\samis\image-drop
 .venv\Scripts\python main.py
 ```
 
@@ -53,11 +58,11 @@ storage folder (the SQLite database and cleanup loop assume a single writer).
 On the first run Windows asks whether to allow Python. Allow it on **Private
 networks** only. If you dismissed the prompt, the phone will not be able to
 connect. Fix it in *Windows Security → Firewall & network protection → Allow an
-app through firewall*, or via an elevated PowerShell:
+app through firewall*, or via an elevated PowerShell in the project folder:
 
 ```powershell
 # The venv's python.exe only launches the base Python, so the rule needs that one.
-$python = & C:\Users\samis\image-drop\.venv\Scripts\python -c "import sys; print(sys._base_executable)"
+$python = & .venv\Scripts\python -c "import sys; print(sys._base_executable)"
 New-NetFirewallRule -DisplayName "image-drop" -Direction Inbound `
   -Program $python -Action Allow -Profile Private
 ```
