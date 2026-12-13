@@ -294,6 +294,24 @@ video.thumb { background: #000; }
 .status-chip.expired, .status-chip.canceled { color: var(--warn); border-color: rgba(241, 180, 84, 0.35); }
 .countdown { font-size: 0.78rem; color: var(--muted); }
 
+.batch {
+  border: 1px solid var(--accent); border-radius: 14px;
+  padding: 0.7rem; display: grid; gap: 0.7rem; min-width: 0;
+}
+.batch-bar { display: grid; gap: 0.6rem; }
+.batch-all {
+  display: flex; align-items: center; gap: 0.6rem; cursor: pointer;
+  font-weight: 600; overflow-wrap: anywhere;
+}
+@media (max-width: 600px) {
+  /* Names matter most here: move the status below so they stay readable. */
+  .transfer-head { flex-wrap: wrap; }
+  .transfer-title { flex: 1 1 7.5rem; }
+  .transfer-title .name, .transfer-title .meta { white-space: normal; overflow-wrap: anywhere; }
+  .batch .thumb { width: 48px; height: 48px; }
+}
+.batch input[type="checkbox"] { width: 22px; height: 22px; flex: none; margin: 0; accent-color: var(--accent); }
+
 .history-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.4rem; }
 .history-list li {
   display: flex; gap: 0.6rem; align-items: baseline;

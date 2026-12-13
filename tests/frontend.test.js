@@ -90,3 +90,15 @@ test("a broken audio device does not break the page", () => {
   app.receive([item("a")]);
   assert.equal(app.document.title, "(1) image-drop");
 });
+
+test("batches keep their files together and respect unticked ones", () => {
+  const app = load();
+  const entry = (id, batch_id, status = "pending") => ({ id, batch_id, status });
+  const list = [entry("a", "1"), entry("b", "2"), entry("c", "1", "accepted"), entry("d", "1")];
+  const groups = app.groupBatches(list);
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(plain(groups).map((g) => g.map((i) => i.id)), [["a", "c", "d"], ["b"]]);
+  assert.deepEqual(plain(app.pickedIn(groups[0], new Set(["d"]))),
+    { all: false, some: true, pending: ["a"], accepted: ["c"] });
+  assert.equal(app.zipUrl("1", ["a", "c"]), "/api/batches/1/zip?ids=a,c");
+});

@@ -19,17 +19,18 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Literal
 from urllib.parse import quote, urlsplit
 
 import uvicorn
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import net
 from config import Settings, load_settings
@@ -119,6 +120,47 @@ def content_disposition(name: str, inline: bool) -> str:
     return f'{kind}; filename="{fallback}"; filename*=UTF-8\'\'{encoded}'
 
 
+_ZIP_UNSAFE = re.compile(r'[<>:"|?*]')
+_WINDOWS_RESERVED = re.compile(r"^(con|prn|aux|nul|com\d|lpt\d)(\.|$)", re.IGNORECASE)
+
+
+def zip_entry_names(names: list[str]) -> list[str]:
+    """Unique file names that can be extracted on Windows, macOS and phones."""
+    taken: set[str] = set()
+    result = []
+    for name in names:
+        name = _ZIP_UNSAFE.sub("_", name).rstrip(". ") or "file"
+        if _WINDOWS_RESERVED.match(name):
+            name = "_" + name
+        stem, suffix = Path(name).stem, Path(name).suffix
+        candidate, n = name, 2
+        while candidate.lower() in taken:
+            candidate = f"{stem} ({n}){suffix}"
+            n += 1
+        taken.add(candidate.lower())
+        result.append(candidate)
+    return result
+
+
+class _ZipSink:
+    """Write-only target that hands finished bytes to the response stream."""
+
+    def __init__(self) -> None:
+        self._parts: list[bytes] = []
+
+    def write(self, data: bytes) -> int:
+        self._parts.append(bytes(data))
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+    def take(self) -> bytes:
+        data = b"".join(self._parts)
+        self._parts.clear()
+        return data
+
+
 def client_ip(request: Request) -> str:
     if request.client and request.client.host:
         return request.client.host
@@ -148,6 +190,11 @@ class HostJoinBody(BaseModel):
 
 class RenameBody(BaseModel):
     name: str = ""
+
+
+class BulkBody(BaseModel):
+    action: Literal["accept", "decline"]
+    ids: list[str] = Field(min_length=1, max_length=1000)
 
 
 # ---------------------------------------------------------------------------
@@ -948,6 +995,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             cleanup_once(request.app)
         return {"ok": True}
 
+    @app.post("/api/transfers/bulk")
+    def bulk(
+        request: Request,
+        body: BulkBody,
+        device: dict = Depends(require_device),
+    ) -> dict:
+        """Accept or decline several transfers at once.
+
+        Transfers that were already handled, canceled or expired are skipped,
+        so one stale file never blocks the rest of a batch.
+        """
+        store: Store = request.app.state.store
+        ids = list(dict.fromkeys(body.ids))
+        transfers = [store.get_transfer(transfer_id) for transfer_id in ids]
+        for transfer in transfers:
+            if not transfer:
+                raise HTTPException(status_code=404, detail="Transfer not found")
+            if transfer["recipient_id"] != device["id"]:
+                raise HTTPException(status_code=403, detail="Not your transfer")
+        now = time.time()
+        done = 0
+        for transfer in transfers:
+            if body.action == "decline":
+                changed = store.set_transfer_status(
+                    transfer["id"], "declined", now, expected=("pending",)
+                )
+            else:
+                changed = transfer["expires_at"] > now and store.mark_accepted(
+                    transfer["id"], now
+                )
+            done += bool(changed)
+        if body.action == "decline":
+            with suppress(Exception):
+                cleanup_once(request.app)
+        return {"done": done, "skipped": len(ids) - done}
+
     # -- download ----------------------------------------------------------
 
     def parse_range(header: str | None, size: int) -> tuple[int, int] | None:
@@ -1113,6 +1196,93 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         return TrackedStream(
             stream(), status_code=status_code, headers=headers, on_close=release
+        )
+
+    @app.get("/api/batches/{batch_id}/zip")
+    def download_zip(
+        batch_id: str,
+        request: Request,
+        ids: str = "",
+        device: dict = Depends(require_device),
+    ):
+        """Stream accepted files of one batch as a single zip.
+
+        ``ids`` is a comma-separated list of transfers; leaving it out means
+        every accepted file in the batch.
+        """
+        state = request.app.state
+        settings: Settings = state.settings
+        store: Store = state.store
+        mine = {
+            t["id"]: t
+            for t in store.list_active_transfers_for_device(device["id"])
+            if t["batch_id"] == batch_id
+            and t["recipient_id"] == device["id"]
+            and t["status"] == "accepted"
+        }
+        wanted = [i for i in dict.fromkeys(ids.split(",")) if i] or list(mine)
+        now = time.time()
+        if not wanted or any(
+            i not in mine or mine[i]["expires_at"] <= now for i in wanted
+        ):
+            raise HTTPException(
+                status_code=410, detail="Some of these files are no longer available"
+            )
+        chosen = [mine[i] for i in wanted]
+        files = [store.get_file(t["file_id"]) for t in chosen]
+        paths = [settings.storage_dir / f["stored_name"] for f in files]
+        file_ids = [f["id"] for f in files]
+        for file_id in file_ids:
+            state.active_downloads.add(file_id)
+        if not all(safe_is_file(path) for path in paths):
+            for file_id in file_ids:
+                state.active_downloads.discard(file_id)
+            raise HTTPException(
+                status_code=410, detail="Some of these files are no longer available"
+            )
+
+        names = zip_entry_names([f["original_name"] for f in files])
+        stamp = time.localtime(now)
+        current = None
+        delivered = False
+
+        def stream() -> Iterator[bytes]:
+            nonlocal current, delivered
+            sink = _ZipSink()
+            # Photos and videos are already compressed, so just store them.
+            with zipfile.ZipFile(sink, "w", zipfile.ZIP_STORED) as archive:
+                for file_row, path, name in zip(files, paths, names):
+                    info = zipfile.ZipInfo(name, stamp[:6])
+                    info.file_size = int(file_row["size"])  # picks zip64 if needed
+                    current = open(path, "rb")
+                    with archive.open(info, "w") as entry:
+                        while chunk := current.read(CHUNK):
+                            entry.write(chunk)
+                            yield sink.take()
+                    current.close()
+            yield sink.take()
+            for transfer in chosen:
+                store.mark_downloaded(transfer["id"], time.time())
+            delivered = True
+
+        def release() -> None:
+            if current is not None:
+                current.close()
+            for file_id in file_ids:
+                state.active_downloads.discard(file_id)
+            if delivered:
+                with suppress(Exception):
+                    cleanup_once(request.app)
+
+        filename = time.strftime("image-drop %Y-%m-%d %H%M.zip", stamp)
+        return TrackedStream(
+            stream(),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": content_disposition(filename, inline=False),
+                "Cache-Control": "no-store",
+            },
+            on_close=release,
         )
 
     # -- host APIs ---------------------------------------------------------

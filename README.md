@@ -6,6 +6,8 @@ picks a device from the list, and sends files. The receiver accepts or declines,
 then downloads. Nothing touches the internet.
 
 - Targeted sends with **Accept / Decline** (multi-recipient supported)
+- Got several files at once? Tick the ones you want, accept them together, and
+  download them as one zip, or handle each file on its own
 - Photos, videos, or any file type — no size cap (free disk space is checked)
 - A sound and a "(2) image-drop" tab title when something arrives
 - Browser UI with QR code + PIN; nothing to install on phones
@@ -49,6 +51,9 @@ link. Open the host page first:
 - Pick one or more online devices, choose files (or use **Camera / Photos** on a
   phone), and press **Send**.
 - The receiver taps **Accept**, then **Download** (or **Decline**).
+- When several files arrive together, untick any you do not want, then use
+  **Accept selected** and **Download … as zip**. Unticked files stay waiting until
+  you accept or decline them, or they expire.
 
 The PIN is random on every start, and old sessions are invalidated on restart.
 Pending transfers do not survive a restart. Run exactly one server process per

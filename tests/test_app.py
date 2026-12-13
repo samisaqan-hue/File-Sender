@@ -7,16 +7,22 @@ several devices by replaying each device's session cookie explicitly.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
+import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
+import httpx
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 
 import main
@@ -855,14 +861,9 @@ def test_readme_defaults_match_config(monkeypatch):
         assert float(getattr(settings, key.lower())) == float(value), key
 
 
-def test_dropped_download_does_not_lock_the_staged_file(tmp_path: Path):
-    """Needs a real server: TestClient never disconnects mid-response."""
-    import threading
-
-    import httpx
-    import uvicorn
-
-    app = make_app(tmp_path)
+@contextmanager
+def live_server(app: main.FastAPI):
+    """A real server: TestClient never disconnects mid-response."""
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -871,34 +872,44 @@ def test_dropped_download_does_not_lock_the_staged_file(tmp_path: Path):
     )
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
-
-    def wait_for(condition):
-        deadline = time.time() + 10
-        while not condition() and time.time() < deadline:
-            time.sleep(0.02)
-        assert condition()
-
     try:
         wait_for(lambda: server.started)
         with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=30) as client:
-            sender = join(client, app, "Alice")
-            receiver = join(client, app, "Bob")
-            send_single(sender, [receiver], payload=b"x" * 40_000_000)
-            transfer_id = receiver.state()["incoming"][0]["id"]
-            receiver.accept(transfer_id)
-            with client.stream(
-                "GET",
-                f"/api/transfers/{transfer_id}/download",
-                headers={"Cookie": f"{COOKIE}={receiver.token}"},
-            ) as response:
-                next(response.iter_bytes())
-            wait_for(lambda: not app.state.active_downloads.snapshot())
-            assert app.state.store.get_transfer(transfer_id)["status"] == "accepted"
-            assert receiver.download(transfer_id).status_code == 200
-            wait_for(lambda: staged_files(app) == [])
+            yield client
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+
+
+def wait_for(condition):
+    deadline = time.time() + 10
+    while not condition() and time.time() < deadline:
+        time.sleep(0.02)
+    assert condition()
+
+
+@pytest.mark.parametrize("as_zip", [False, True])
+def test_dropped_download_does_not_lock_staged_files(tmp_path: Path, as_zip):
+    app = make_app(tmp_path)
+    with live_server(app) as client:
+        sender = join(client, app, "Alice")
+        receiver = join(client, app, "Bob")
+        big = [("files", (f"{n}.bin", b"x" * 40_000_000)) for n in range(1 + as_zip)]
+        assert sender.send(big, [receiver]).status_code == 200
+        incoming = receiver.state()["incoming"]
+        for item in incoming:
+            receiver.accept(item["id"])
+        url = f"/api/transfers/{incoming[0]['id']}/download"
+        if as_zip:
+            url = f"/api/batches/{incoming[0]['batch_id']}/zip"
+        with client.stream(
+            "GET", url, headers={"Cookie": f"{COOKIE}={receiver.token}"}
+        ) as response:
+            next(response.iter_bytes())
+        wait_for(lambda: not app.state.active_downloads.snapshot())
+        assert {t["status"] for t in receiver.state()["incoming"]} == {"accepted"}
+        assert receiver.req("GET", url).status_code == 200
+        wait_for(lambda: staged_files(app) == [])
 
 
 # ---------------------------------------------------------------------------
@@ -920,3 +931,114 @@ def test_every_element_id_used_by_app_js_exists():
     used = set(re.findall(r'\$\("([^"]+)"\)', (public / "app.js").read_text("utf-8")))
     defined = set(re.findall(r'\bid="([^"]+)"', (public / "index.html").read_text("utf-8")))
     assert used and used <= defined, used - defined
+
+
+# ---------------------------------------------------------------------------
+# Batches
+# ---------------------------------------------------------------------------
+
+
+def send_batch(sender: Device, recipients, files: list[tuple[str, bytes]]) -> str:
+    parts = [("files", (name, data, "application/octet-stream")) for name, data in files]
+    response = sender.send(parts, recipients)
+    assert response.status_code == 200, response.text
+    return response.json()["batch_id"]
+
+
+def by_name(device: Device) -> dict[str, dict]:
+    return {t["file"]["name"]: t for t in device.state()["incoming"]}
+
+
+def bulk(device: Device, action: str, ids: list[str]):
+    return device.req("POST", "/api/transfers/bulk", json={"action": action, "ids": ids})
+
+
+def get_zip(device: Device, batch_id: str, ids: list[str] | None = None):
+    query = f"?ids={','.join(ids)}" if ids else ""
+    return device.req("GET", f"/api/batches/{batch_id}/zip{query}")
+
+
+def test_pick_some_files_and_download_them_as_zip(client: TestClient, app: main.FastAPI):
+    alice, bob = join(client, app, "Alice"), join(client, app, "Bob")
+    batch = send_batch(alice, [bob], [("a.bin", b"A" * 3_000_000), ("b.txt", b"bee"), ("c.txt", b"")])
+    items = by_name(bob)
+    chosen = [items["a.bin"]["id"], items["c.txt"]["id"]]
+    assert bulk(bob, "accept", chosen).json() == {"done": 2, "skipped": 0}
+
+    response = get_zip(bob, batch, chosen)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/zip"
+    archive = zipfile.ZipFile(io.BytesIO(response.content))
+    assert archive.testzip() is None
+    assert {n: archive.read(n) for n in archive.namelist()} == {
+        "a.bin": b"A" * 3_000_000, "c.txt": b"",
+    }
+    # Delivered files are cleaned up; the one not picked is still waiting.
+    assert list(by_name(bob)) == ["b.txt"]
+    assert len(staged_files(app)) == 1
+    assert app.state.active_downloads.snapshot() == set()
+
+
+def test_zip_without_ids_takes_every_accepted_file(client: TestClient, app: main.FastAPI):
+    alice, bob = join(client, app, "Alice"), join(client, app, "Bob")
+    batch = send_batch(alice, [bob], [("a.txt", b"1"), ("b.txt", b"2"), ("c.txt", b"3")])
+    items = by_name(bob)
+    assert get_zip(bob, batch).status_code == 410  # nothing accepted yet
+    bulk(bob, "accept", [items["a.txt"]["id"], items["b.txt"]["id"]])
+    archive = zipfile.ZipFile(io.BytesIO(get_zip(bob, batch).content))
+    assert sorted(archive.namelist()) == ["a.txt", "b.txt"]
+
+
+def test_zip_and_bulk_are_limited_to_the_recipient(client: TestClient, app: main.FastAPI):
+    alice, bob, eve = (join(client, app, n) for n in ("Alice", "Bob", "Eve"))
+    batch = send_batch(alice, [bob], [("a.txt", b"1"), ("b.txt", b"2")])
+    ids = [t["id"] for t in bob.state()["incoming"]]
+    for outsider in (alice, eve):
+        assert bulk(outsider, "accept", ids).status_code == 403
+        assert bulk(outsider, "decline", ids).status_code == 403
+    assert get_zip(bob, batch, ids).status_code == 410  # still needs accepting
+    bulk(bob, "accept", ids)
+    for outsider in (alice, eve):
+        assert get_zip(outsider, batch, ids).status_code == 410
+        assert get_zip(outsider, batch).status_code == 410
+    assert client.get(f"/api/batches/{batch}/zip").status_code == 401
+    assert len(bob.state()["incoming"]) == 2
+
+
+def test_zip_leaves_other_recipients_alone(client: TestClient, app: main.FastAPI):
+    alice, bob, carol = (join(client, app, n) for n in ("Alice", "Bob", "Carol"))
+    batch = send_batch(alice, [bob, carol], [("a.txt", b"1"), ("b.txt", b"2")])
+    bulk(bob, "accept", [t["id"] for t in bob.state()["incoming"]])
+    assert get_zip(bob, batch).status_code == 200
+    assert len(staged_files(app)) == 2
+    assert {t["status"] for t in carol.state()["incoming"]} == {"pending"}
+
+
+def test_bulk_skips_files_already_handled(client: TestClient, app: main.FastAPI):
+    alice, bob = join(client, app, "Alice"), join(client, app, "Bob")
+    send_batch(alice, [bob], [("a.txt", b"1"), ("b.txt", b"2")])
+    items = by_name(bob)
+    ids = [items["a.txt"]["id"], items["b.txt"]["id"]]
+    alice.cancel(ids[0])
+    assert bulk(bob, "accept", ids).json() == {"done": 1, "skipped": 1}
+    assert bulk(bob, "decline", ids).json() == {"done": 0, "skipped": 2}
+    assert bulk(bob, "accept", []).status_code == 422
+    assert bulk(bob, "delete", ids).status_code == 422
+    assert bulk(bob, "accept", ["nope"]).status_code == 404
+
+
+def test_expired_batch_cannot_be_accepted_or_zipped(client: TestClient, app: main.FastAPI, monkeypatch):
+    alice, bob = join(client, app, "Alice"), join(client, app, "Bob")
+    batch = send_batch(alice, [bob], [("a.txt", b"1"), ("b.txt", b"2")])
+    ids = [t["id"] for t in bob.state()["incoming"]]
+    bulk(bob, "accept", ids[:1])
+    clock = time.time
+    monkeypatch.setattr(main.time, "time", lambda: clock() + 601)
+    assert bulk(bob, "accept", ids[1:]).json() == {"done": 0, "skipped": 1}
+    assert get_zip(bob, batch, ids[:1]).status_code == 410
+
+
+def test_zip_names_are_unique_and_extractable():
+    assert main.zip_entry_names(
+        ["IMG.jpg", "img.JPG", "IMG.jpg", "a:b?.txt", "con.txt", "IMG (2).jpg"]
+    ) == ["IMG.jpg", "img (2).JPG", "IMG (3).jpg", "a_b_.txt", "_con.txt", "IMG (2) (2).jpg"]

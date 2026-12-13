@@ -19,6 +19,7 @@ const state = {
   pollTimer: null,
   countdownTimer: null,
   lastStore: {},
+  unpicked: new Set(), // batch files the person has unticked
 };
 
 class AuthError extends Error {}
@@ -437,12 +438,139 @@ function renderIncoming() {
   empty.hidden = state.incoming.length > 0;
   if (state.signatures.incoming === sig) return;
   state.signatures.incoming = sig;
+  // Rebuilding the list must not throw keyboard users back to the page top.
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = focused && focused.getAttribute("data-key");
+  const focusBatch = focused && focused.closest("[data-batch]");
+  const batchKey = focusBatch && `all:${focusBatch.getAttribute("data-batch")}`;
   clear(list);
 
-  for (const item of state.incoming) list.append(incomingCard(item));
+  for (const batch of groupBatches(state.incoming)) {
+    list.append(batch.length > 1 ? batchCard(batch) : incomingCard(batch[0]));
+  }
+  if (focused) {
+    const nodes = Array.from(list.querySelectorAll("[data-key]"));
+    const find = (key) => nodes.find((node) => !node.hidden && node.getAttribute("data-key") === key);
+    const target = find(focusKey) || find(batchKey);
+    if (target) target.focus({ preventScroll: true });
+  }
 }
 
-function incomingCard(item) {
+/* -- batches: pick some files, accept or download them together ----------- */
+
+function groupBatches(items) {
+  const groups = new Map();
+  for (const item of items) {
+    if (!groups.has(item.batch_id)) groups.set(item.batch_id, []);
+    groups.get(item.batch_id).push(item);
+  }
+  return Array.from(groups.values());
+}
+
+function pickedIn(batch, unpicked) {
+  const picked = batch.filter((item) => !unpicked.has(item.id));
+  return {
+    all: picked.length === batch.length,
+    some: picked.length > 0,
+    pending: picked.filter((item) => item.status === "pending").map((item) => item.id),
+    accepted: picked.filter((item) => item.status === "accepted").map((item) => item.id),
+  };
+}
+
+function zipUrl(batchId, ids) {
+  return `/api/batches/${encodeURIComponent(batchId)}/zip?ids=${ids.join(",")}`;
+}
+
+function batchCard(batch) {
+  const size = batch.reduce((sum, item) => sum + item.file.size, 0);
+  const id = batch[0].batch_id;
+  const selectAll = el("input", {
+    type: "checkbox", "data-key": `all:${id}`,
+    "aria-label": `Select all ${batch.length} files from ${batch[0].peer.name}`,
+  });
+  const accept = el("button", { class: "btn primary small", type: "button", "data-key": `accept:${id}` });
+  const decline = el("button", { class: "btn danger small", type: "button", "data-key": `decline:${id}` });
+  const zip = el("a", { class: "btn primary small", target: "_blank", rel: "noopener", "data-key": `zip:${id}` });
+  const hint = el("span", { class: "muted small", text: "Tick the files you want." });
+  const boxes = [];
+
+  const refresh = () => {
+    const picked = pickedIn(batch, state.unpicked);
+    selectAll.checked = picked.all;
+    selectAll.indeterminate = picked.some && !picked.all;
+    accept.hidden = decline.hidden = picked.pending.length === 0;
+    accept.textContent = `Accept selected (${picked.pending.length})`;
+    decline.textContent = `Decline selected (${picked.pending.length})`;
+    // One file has its own Download button already.
+    zip.hidden = picked.accepted.length < 2;
+    zip.textContent = `Download ${picked.accepted.length} as zip`;
+    zip.setAttribute("href", zipUrl(id, picked.accepted));
+    hint.hidden = picked.some;
+  };
+  const pick = (fileId, on) => {
+    if (on) state.unpicked.delete(fileId);
+    else state.unpicked.add(fileId);
+  };
+
+  // A double click would ask for files the first download already used up.
+  let lastZip = 0;
+  zip.addEventListener("click", (event) => {
+    if (Date.now() - lastZip < 3000) { event.preventDefault(); return; }
+    lastZip = Date.now();
+    toast("Preparing your zip…");
+  });
+
+  selectAll.addEventListener("change", () => {
+    const on = selectAll.checked;
+    batch.forEach((item, index) => { pick(item.id, on); boxes[index].checked = on; });
+    refresh();
+  });
+  accept.addEventListener("click", () =>
+    actBulk(accept, "accept", pickedIn(batch, state.unpicked).pending));
+  decline.addEventListener("click", () =>
+    actBulk(decline, "decline", pickedIn(batch, state.unpicked).pending));
+
+  const files = batch.map((item) => {
+    const box = el("input", {
+      type: "checkbox", class: "pick", "data-key": `pick:${item.id}`, "aria-label": `Select ${item.file.name}`,
+    });
+    box.checked = !state.unpicked.has(item.id);
+    box.addEventListener("change", () => { pick(item.id, box.checked); refresh(); });
+    boxes.push(box);
+    return incomingCard(item, box);
+  });
+
+  refresh();
+  return el("li", { class: "batch", "data-batch": id }, [
+    el("div", { class: "batch-bar" }, [
+      el("label", { class: "batch-all" }, [
+        selectAll,
+        el("span", { text: `${batch.length} files from ${batch[0].peer.name} · ${fmtBytes(size)}` }),
+      ]),
+      el("div", { class: "transfer-actions" }, [accept, decline, zip, hint]),
+    ]),
+    el("ul", { class: "transfer-list" }, files),
+  ]);
+}
+
+async function actBulk(button, action, ids) {
+  const files = `${ids.length} file${ids.length === 1 ? "" : "s"}`;
+  if (action === "decline" && !window.confirm(
+    `Decline ${files}? The sender will be told and the files will be deleted.`)) return;
+  button.disabled = true;
+  try {
+    const result = await postJSON("/api/transfers/bulk", { action, ids });
+    const verb = action === "accept" ? "Accepted" : "Declined";
+    const skipped = result.skipped ? `, ${result.skipped} no longer available` : "";
+    toast(`${verb} ${result.done}${skipped}`, result.done ? "good" : "bad");
+    await refreshNow();
+  } catch (error) {
+    if (!(error instanceof AuthError)) toast(error.message, "bad");
+  }
+  button.disabled = false;
+}
+
+function incomingCard(item, pickBox = null) {
   const file = item.file;
   const kind = fileKind(file.mime, file.name);
   const card = el("li", { class: "transfer" });
@@ -471,6 +599,7 @@ function incomingCard(item) {
   ]);
 
   const head = el("div", { class: "transfer-head" }, [
+    pickBox,
     thumb,
     el("div", { class: "transfer-title" }, [
       el("span", { class: "name", text: file.name, title: file.name }),
@@ -485,9 +614,9 @@ function incomingCard(item) {
 
   const actions = el("div", { class: "transfer-actions" });
   if (item.status === "pending") {
-    const acceptBtn = el("button", { class: "btn primary small", type: "button", text: "Accept" });
+    const acceptBtn = el("button", { class: "btn primary small", type: "button", text: "Accept", "data-key": `accept:${item.id}` });
     acceptBtn.addEventListener("click", () => act(acceptBtn, `/api/transfers/${item.id}/accept`, "Accepted"));
-    const declineBtn = el("button", { class: "btn danger small", type: "button", text: "Decline" });
+    const declineBtn = el("button", { class: "btn danger small", type: "button", text: "Decline", "data-key": `decline:${item.id}` });
     declineBtn.addEventListener("click", () =>
       act(declineBtn, `/api/transfers/${item.id}/decline`, "Declined",
         "Decline this transfer? The sender will be told and the file will be deleted.")
