@@ -59,6 +59,25 @@ The PIN is random on every start, and old sessions are invalidated on restart.
 Pending transfers do not survive a restart. Run exactly one server process per
 storage folder (the SQLite database and cleanup loop assume a single writer).
 
+### Desktop app (Windows)
+
+Prefer an icon near the clock to a PowerShell window? Create the shortcuts once
+(the first line adds the packages it needs, if you set the project up earlier):
+
+```powershell
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python desktop.py --install-shortcut
+```
+
+Then open **WiFi File Sender** from your desktop or Start menu. It starts the
+server and opens the host page, already signed in. Click the icon near the clock
+to open the page again, or right-click it to see the PIN and to stop, start or
+quit. Windows may hide the icon behind the **^** arrow; drag it out to keep it
+visible. Stopping and starting creates a new PIN, as usual.
+
+Problems are written to `image-drop.log` in the project folder. If you move the
+project folder, run the command again.
+
 ### Windows Firewall
 
 On the first run Windows asks whether to allow Python. Allow it on **Private
@@ -149,6 +168,7 @@ single use, port preflight, and filename sanitization.
 
 ```
 main.py          FastAPI app, routes, cleanup loop
+desktop.py       tray icon app for Windows
 config.py        settings + env overrides
 db.py            SQLite schema and queries
 net.py           LAN address detection, QR generation

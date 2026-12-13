@@ -8,3 +8,4 @@ image-drop.db-shm
 image-drop.db-journal
 *.pyc
 opencode-*
+image-drop.log

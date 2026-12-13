@@ -139,7 +139,9 @@ async function api(path, options = {}, allowAuthRedirect = true) {
     throw new Error("Cannot reach the server. Is the host PC awake?");
   }
   if (response.status === 401) {
-    if (allowAuthRedirect) showJoin();
+    if (allowAuthRedirect) {
+      showJoin("The server was restarted or your session ended. Enter the PIN shown on the host PC now.");
+    }
     throw new AuthError("Not joined");
   }
   let body = null;
