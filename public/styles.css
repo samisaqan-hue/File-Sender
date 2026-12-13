@@ -30,6 +30,11 @@ html, body {
 
 [hidden] { display: none !important; }
 
+/* Grid columns grow to fit their widest unbroken text unless told otherwise;
+   without this, one long device or file name stretches the whole page. */
+.card, .recipients, .recipient-list, .transfer-list, .selected-files,
+.history-list, .batch, .transfer, .toasts { grid-template-columns: minmax(0, 1fr); }
+
 h1, h2, h3 { margin: 0; font-weight: 650; letter-spacing: 0.01em; }
 h1 { font-size: 1.45rem; }
 h2 { font-size: 1.12rem; }
@@ -83,14 +88,14 @@ p { margin: 0; }
 
 .layout {
   display: grid; gap: 1rem;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   padding: 1rem;
   max-width: 1180px;
   margin: 0 auto;
 }
 
 @media (min-width: 920px) {
-  .layout { grid-template-columns: 1.05fr 1fr; align-items: start; }
+  .layout { grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); align-items: start; }
   .host-panel { grid-column: 1 / -1; }
   .layout > .card:nth-of-type(2) { grid-row: span 2; }
 }
@@ -319,6 +324,7 @@ video.thumb { background: #000; }
   font-size: 0.86rem;
 }
 .history-list .hname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-list .muted { min-width: 0; max-width: 60%; overflow-wrap: anywhere; }
 .history-list .htime { color: var(--muted); font-size: 0.75rem; white-space: nowrap; }
 
 .collapse-btn {
