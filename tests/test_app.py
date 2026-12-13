@@ -6,7 +6,10 @@ several devices by replaying each device's session cookie explicitly.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import re
 import socket
 import time
 from pathlib import Path
@@ -15,7 +18,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
-from config import Settings
+from config import Settings, load_settings
 
 PIN = "123456"
 COOKIE = "imagedrop_device"
@@ -486,8 +489,14 @@ def test_active_download_guard_blocks_cleanup(tmp_path: Path):
         app.state.active_downloads.add(transfer["file_id"])
         app.state.store.expire_overdue(time.time() + 10_000, app.state.active_downloads)
         assert app.state.store.get_transfer(transfer_id)["status"] == "accepted"
+        # Even once the transfer is over, cleanup must not touch a file that is
+        # still being streamed.
+        app.state.store.set_transfer_status(transfer_id, "canceled", time.time())
+        main.cleanup_once(app)
         assert len(staged_files(app)) == 1
         app.state.active_downloads.discard(transfer["file_id"])
+        main.cleanup_once(app)
+        assert staged_files(app) == []
 
 
 def test_missing_file_is_reconciled(client: TestClient, app: main.FastAPI):
@@ -519,7 +528,10 @@ def test_file_size_limit(tmp_path: Path):
         assert staged_files(app) == []
 
 
-def test_disk_reserve_returns_507(tmp_path: Path):
+@pytest.mark.parametrize("skip_early_check", [False, True])
+def test_disk_reserve_returns_507(tmp_path: Path, monkeypatch, skip_early_check):
+    if skip_early_check:  # reach the route's own check
+        monkeypatch.setattr(main, "upload_fits", lambda *_: True)
     app = make_app(tmp_path, reserve_bytes=10**15)
     with TestClient(app) as client:
         sender = join(client, app, "Alice")
@@ -534,6 +546,8 @@ def test_traversal_filename_is_sanitized(client: TestClient, app: main.FastAPI):
     receiver = join(client, app, "Bob")
     payload = b"safe"
     send_single(sender, [receiver], payload=payload, name="../../evil.txt")
+    (staged,) = staged_files(app)
+    assert re.fullmatch(r"[0-9a-f]{32}\.txt", staged.name)
 
     transfer_id = receiver.state()["incoming"][0]["id"]
     receiver.accept(transfer_id)
@@ -542,9 +556,6 @@ def test_traversal_filename_is_sanitized(client: TestClient, app: main.FastAPI):
     disposition = download.headers["content-disposition"]
     assert "evil.txt" in disposition
     assert ".." not in disposition
-    for path in app.state.settings.storage_dir.iterdir():
-        if path.is_file():
-            assert "evil" not in path.name
 
 
 def test_declined_files_are_removed_but_history_kept(client: TestClient, app: main.FastAPI):
@@ -676,7 +687,6 @@ def test_partial_decline_keeps_file_for_other_recipient(client: TestClient, app:
     bob = join(client, app, "Bob")
     carol = join(client, app, "Carol")
     send_single(sender, [bob, carol])
-    bob.download  # noqa: B018 - readability only
 
     bob_id = bob.state()["incoming"][0]["id"]
     carol_id = carol.state()["incoming"][0]["id"]
@@ -715,3 +725,175 @@ def test_random_pin_format_and_rotation(tmp_path: Path, monkeypatch):
     second = make_app(tmp_path / "one", pin_override=None)
     with TestClient(second) as client:
         assert second.state.pin == "515151"
+        assert client.post("/api/join", json={"pin": "424242"}).status_code == 401
+        assert client.post("/api/join", json={"pin": "515151"}).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Regression tests from the takeover review
+# ---------------------------------------------------------------------------
+
+
+def test_recipient_going_idle_during_upload_does_not_void_it(tmp_path: Path, monkeypatch):
+    app = make_app(tmp_path, online_window=15.0)
+    with TestClient(app) as client:
+        sender = join(client, app, "Alice")
+        receiver = join(client, app, "Bob")
+        real_loads = main.json.loads
+
+        # By the time the body has arrived, Bob was last seen 10s before the
+        # upload started and the clock has moved on another 60s.
+        app.state.store.touch_device(receiver.id, time.time() - 10)
+        offset = {"s": 0.0}
+        clock = time.time
+
+        def slow_loads(raw):
+            offset["s"] = 60.0
+            return real_loads(raw)
+
+        monkeypatch.setattr(main.json, "loads", slow_loads)
+        monkeypatch.setattr(main.time, "time", lambda: clock() + offset["s"])
+        response = sender.send(uploaded("a.txt", b"x"), [receiver])
+        assert response.status_code == 200, response.text
+
+
+def test_offline_recipient_is_still_rejected(tmp_path: Path):
+    app = make_app(tmp_path, online_window=15.0)
+    with TestClient(app) as client:
+        sender = join(client, app, "Alice")
+        receiver = join(client, app, "Bob")
+        app.state.store.touch_device(receiver.id, time.time() - 20)
+        assert sender.send(uploaded("a.txt", b"x"), [receiver]).status_code == 409
+
+
+def test_disconnect_before_first_byte_releases_file():
+    active = main.ActiveDownloads()
+    active.add("f")
+    response = main.TrackedStream(
+        iter([b"data"]), on_close=lambda: active.discard("f")
+    )
+
+    async def gone(*_):
+        raise OSError("client went away")
+
+    async def run():
+        scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
+        with pytest.raises(Exception):
+            await response(scope, gone, gone)
+
+    asyncio.run(run())
+    assert "f" not in active
+
+
+def test_restart_does_not_leave_ghost_devices(tmp_path: Path):
+    first = make_app(tmp_path)
+    with TestClient(first) as client:
+        join(client, first, "Phone")
+    second = make_app(tmp_path)
+    with TestClient(second) as client:
+        phone = join(client, second, "Phone")
+        assert [d["id"] for d in phone.state()["devices"]] == [phone.id]
+
+
+def test_static_files_are_revalidated(client: TestClient):
+    assert client.get("/static/app.js").headers["cache-control"] == "no-cache"
+
+
+def test_upload_needs_room_for_both_copies(tmp_path: Path, monkeypatch):
+    from collections import namedtuple
+
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(main.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(main.shutil, "disk_usage", lambda _: usage(0, 0, 1000))
+    settings = Settings(storage_dir=tmp_path, reserve_bytes=100)
+    assert main.upload_fits(450, settings)
+    assert not main.upload_fits(451, settings)
+
+
+def test_sweep_keeps_files_with_a_pending_transfer(tmp_path: Path):
+    app = make_app(tmp_path, sweep_grace=0.0)
+    with TestClient(app) as client:
+        sender = join(client, app, "Alice")
+        receiver = join(client, app, "Bob")
+        send_single(sender, [receiver])
+        (staged,) = staged_files(app)
+        os.utime(staged, (1, 1))
+        main.cleanup_once(app)
+        assert staged.exists()
+        assert len(receiver.state()["incoming"]) == 1
+
+
+def test_svg_is_never_served_inline(client: TestClient, app: main.FastAPI):
+    sender = join(client, app, "Alice")
+    receiver = join(client, app, "Bob")
+    send_single(sender, [receiver], payload=b"<svg/>", name="x.svg", mime="image/svg+xml")
+    transfer_id = receiver.state()["incoming"][0]["id"]
+    assert receiver.download(transfer_id, inline=True).status_code == 409
+    receiver.accept(transfer_id)
+    response = receiver.download(transfer_id, inline=True)
+    assert response.headers["content-disposition"].startswith("attachment")
+
+
+@pytest.mark.parametrize("pin", ["abcdef", "1234567", "123"])
+def test_unusable_custom_pin_is_refused(monkeypatch, pin):
+    monkeypatch.setenv("IMAGEDROP_PIN", pin)
+    with pytest.raises(ValueError):
+        load_settings()
+
+
+def test_readme_defaults_match_config(monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("IMAGEDROP_"):
+            monkeypatch.delenv(key)
+    readme = (Path(main.__file__).parent / "README.md").read_text(encoding="utf-8")
+    documented = dict(re.findall(r"\| `IMAGEDROP_(\w+)` \| `(\d+)` \|", readme))
+    assert "SWEEP_GRACE" in documented
+    settings = load_settings()
+    for key, value in documented.items():
+        assert float(getattr(settings, key.lower())) == float(value), key
+
+
+def test_dropped_download_does_not_lock_the_staged_file(tmp_path: Path):
+    """Needs a real server: TestClient never disconnects mid-response."""
+    import threading
+
+    import httpx
+    import uvicorn
+
+    app = make_app(tmp_path)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    def wait_for(condition):
+        deadline = time.time() + 10
+        while not condition() and time.time() < deadline:
+            time.sleep(0.02)
+        assert condition()
+
+    try:
+        wait_for(lambda: server.started)
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=30) as client:
+            sender = join(client, app, "Alice")
+            receiver = join(client, app, "Bob")
+            send_single(sender, [receiver], payload=b"x" * 40_000_000)
+            transfer_id = receiver.state()["incoming"][0]["id"]
+            receiver.accept(transfer_id)
+            with client.stream(
+                "GET",
+                f"/api/transfers/{transfer_id}/download",
+                headers={"Cookie": f"{COOKIE}={receiver.token}"},
+            ) as response:
+                next(response.iter_bytes())
+            wait_for(lambda: not app.state.active_downloads.snapshot())
+            assert app.state.store.get_transfer(transfer_id)["status"] == "accepted"
+            assert receiver.download(transfer_id).status_code == 200
+            wait_for(lambda: staged_files(app) == [])
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)

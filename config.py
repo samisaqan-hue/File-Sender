@@ -7,6 +7,7 @@ but the defaults are what you want for normal use.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -78,8 +79,9 @@ class Settings:
     # Seconds an incoming transfer waits (pending or accepted) before expiring.
     transfer_timeout: float = 600.0
 
-    # A device is "online" if it polled within this many seconds.
-    online_window: float = 15.0
+    # A device is "online" if it polled within this many seconds. Browsers slow
+    # background tabs to one poll per minute, so this must stay above 60.
+    online_window: float = 75.0
 
     # Background maintenance tick interval, seconds.
     cleanup_interval: float = 20.0
@@ -132,6 +134,11 @@ def load_settings() -> Settings:
         settings.db_path = Path(db)
 
     settings.pin_override = _env_opt_str("IMAGEDROP_PIN")
+    if settings.pin_override and not re.fullmatch(
+        r"[0-9]{4,6}", settings.pin_override
+    ):
+        # The join form only accepts up to 6 digits.
+        raise ValueError("IMAGEDROP_PIN must be 4 to 6 digits.")
     settings.advertised_host = _env_opt_str("IMAGEDROP_ADVERTISED_HOST")
     settings.transfer_timeout = _env_float(
         "IMAGEDROP_TRANSFER_TIMEOUT", settings.transfer_timeout

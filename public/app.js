@@ -253,7 +253,7 @@ function applyState(data) {
 }
 
 async function poll() {
-  if (document.hidden) return;
+  // Keep polling in background tabs, or this device would look offline.
   try {
     const data = await api("/api/state");
     state.failures = 0;
@@ -796,7 +796,8 @@ async function boot() {
   });
 
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) refreshNow();
+    // Not on the join screen: a 401 there would wipe its message and focus.
+    if (!document.hidden && !$("app-view").hidden) refreshNow();
   });
 
 }

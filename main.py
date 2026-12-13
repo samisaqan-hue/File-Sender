@@ -15,13 +15,14 @@ import secrets
 import shutil
 import socket
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import quote, urlsplit
 
 import uvicorn
@@ -194,6 +195,48 @@ def safe_is_file(path: Path) -> bool:
         return path.is_file()
     except OSError:
         return False
+
+
+def upload_fits(content_length: int, settings: Settings) -> bool:
+    """Whether the disk can take an upload of this size.
+
+    The server first spools the request body to the system temp folder and then
+    copies it into staging, so both copies exist at once. When both folders are
+    on the same drive the upload briefly needs twice its size.
+    """
+    try:
+        temp_dir = tempfile.gettempdir()
+        storage_free = shutil.disk_usage(settings.storage_dir).free
+        temp_free = shutil.disk_usage(temp_dir).free
+        same_drive = (
+            Path(temp_dir).stat().st_dev == settings.storage_dir.stat().st_dev
+        )
+    except OSError:
+        return True  # cannot tell; the write loop still enforces the reserve
+    if same_drive:
+        return content_length * 2 <= storage_free - settings.reserve_bytes
+    return (
+        content_length <= storage_free - settings.reserve_bytes
+        and content_length <= temp_free - settings.reserve_bytes
+    )
+
+
+class TrackedStream(StreamingResponse):
+    """Streaming response that always releases its active-download marker.
+
+    A generator's ``finally`` never runs if the client disconnects before the
+    first chunk, so the release has to live on the response itself.
+    """
+
+    def __init__(self, *args: Any, on_close: Callable[[], None], **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._on_close = on_close
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._on_close()
 
 
 def cleanup_storage(app: FastAPI, now: float, grace: float = 0.0) -> int:
@@ -382,6 +425,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
+        request.state.received_at = time.time()
         origin = request.headers.get("origin")
         if request.method in {"POST", "PUT", "PATCH", "DELETE"} and origin:
             host = request.headers.get("host", "")
@@ -411,14 +455,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             content_length = request.headers.get("content-length")
             if content_length and content_length.isdigit():
-                try:
-                    free = shutil.disk_usage(settings.storage_dir).free
-                except OSError:
-                    free = None
-                if (
-                    free is not None
-                    and int(content_length) > free - settings.reserve_bytes
-                ):
+                if not upload_fits(int(content_length), settings):
                     return JSONResponse(
                         {"detail": "Not enough free disk space"},
                         status_code=507,
@@ -433,6 +470,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if content_type.startswith("text/html"):
             response.headers.setdefault("Content-Security-Policy", HTML_CSP)
             response.headers.setdefault("Cache-Control", "no-store")
+        elif request.url.path.startswith("/static/"):
+            # Revalidate every load so an updated app.js is never stale.
+            response.headers.setdefault("Cache-Control", "no-cache")
         elif request.url.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
         return response
@@ -682,7 +722,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         state = request.app.state
         settings: Settings = state.settings
         store: Store = state.store
-        now = time.time()
 
         try:
             recipient_ids = json.loads(recipients)
@@ -704,7 +743,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(
                     status_code=400, detail="You cannot send to yourself"
                 )
-            if not is_online(target, now, settings.online_window):
+            # Judge "online" as of when the upload began: a phone that locks
+            # during a long upload must not void it at the very end.
+            if not is_online(
+                target, request.state.received_at, settings.online_window
+            ):
                 raise HTTPException(
                     status_code=409, detail=f"{target['name']} is offline"
                 )
@@ -1035,30 +1078,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             and covered_full
         )
         file_id = file_row["id"]
+        # Opened here and closed in release(): an abandoned generator can stay
+        # suspended indefinitely, and on Windows its open handle would block
+        # deleting the staged file.
+        try:
+            handle = open(path, "rb")
+        except OSError:
+            raise HTTPException(
+                status_code=410, detail="File is no longer available"
+            )
         state.active_downloads.add(file_id)
+        delivered = False
 
         def stream() -> Iterator[bytes]:
-            delivered = False
-            try:
-                with open(path, "rb") as handle:
-                    handle.seek(start)
-                    remaining = length
-                    while remaining > 0:
-                        chunk = handle.read(min(CHUNK, remaining))
-                        if not chunk:
-                            break
-                        remaining -= len(chunk)
-                        yield chunk
-                if remaining == 0 and should_mark:
-                    store.mark_downloaded(transfer_id, time.time())
-                    delivered = True
-            finally:
-                state.active_downloads.discard(file_id)
+            nonlocal delivered
+            handle.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = handle.read(min(CHUNK, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+            if remaining == 0 and should_mark:
+                store.mark_downloaded(transfer_id, time.time())
+                delivered = True
+
+        def release() -> None:
+            handle.close()
+            state.active_downloads.discard(file_id)
             if delivered:
                 with suppress(Exception):
                     cleanup_once(request.app)
 
-        return StreamingResponse(stream(), status_code=status_code, headers=headers)
+        return TrackedStream(
+            stream(), status_code=status_code, headers=headers, on_close=release
+        )
 
     # -- host APIs ---------------------------------------------------------
 
@@ -1104,10 +1159,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 def main() -> None:
-    settings = load_settings()
     try:
+        settings = load_settings()
         ensure_port_free(settings.host, settings.port)
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         print(f"\n  [image-drop] {exc}\n")
         raise SystemExit(1)
     app = create_app(settings)

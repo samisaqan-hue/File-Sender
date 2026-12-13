@@ -56,9 +56,10 @@ connect. Fix it in *Windows Security → Firewall & network protection → Allow
 app through firewall*, or via an elevated PowerShell:
 
 ```powershell
+# The venv's python.exe only launches the base Python, so the rule needs that one.
+$python = & C:\Users\samis\image-drop\.venv\Scripts\python -c "import sys; print(sys._base_executable)"
 New-NetFirewallRule -DisplayName "image-drop" -Direction Inbound `
-  -Program "C:\Users\samis\image-drop\.venv\Scripts\python.exe" `
-  -Action Allow -Profile Private
+  -Program $python -Action Allow -Profile Private
 ```
 
 ## How transfers work
@@ -67,8 +68,8 @@ New-NetFirewallRule -DisplayName "image-drop" -Direction Inbound `
 2. Each recipient gets a pending transfer that expires after **10 minutes**.
 3. Accepting enables download; downloading marks the transfer delivered.
    A partial/preview request does not count as delivered.
-4. When a transfer is delivered, declined, canceled, or expired, its staged copy
-   is permanently deleted. The database keeps a small history row.
+4. Once every recipient's transfer is delivered, declined, canceled, or expired,
+   the staged copy is permanently deleted. The database keeps a small history row.
 
 Deleting a staged file in Explorer while a transfer is pending is safe: the next
 maintenance pass marks the transfer "failed" and cleans up the record.
@@ -80,16 +81,18 @@ variables before starting the server:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
+| `IMAGEDROP_HOST` | `0.0.0.0` | Address to listen on |
 | `IMAGEDROP_PORT` | `8000` | HTTP port |
 | `IMAGEDROP_STORAGE_DIR` | `./storage` | Staging folder |
 | `IMAGEDROP_DB_PATH` | `./image-drop.db` | SQLite database |
-| `IMAGEDROP_PIN` | random 6 digits | Fixed PIN instead of random |
+| `IMAGEDROP_PIN` | random 6 digits | Fixed PIN (4 to 6 digits) instead of random |
 | `IMAGEDROP_TRANSFER_TIMEOUT` | `600` | Seconds until a transfer expires |
-| `IMAGEDROP_ONLINE_WINDOW` | `15` | Seconds before a device counts offline |
+| `IMAGEDROP_ONLINE_WINDOW` | `75` | Seconds before a device counts offline (keep above 60 so background tabs stay online) |
 | `IMAGEDROP_MAX_FILE_SIZE` | unlimited | Hard per-file byte limit |
 | `IMAGEDROP_RESERVE_BYTES` | `104857600` | Free space kept on the staging drive |
-| `IMAGEDROP_SWEEP_GRACE` | `600` | Seconds before unreferenced staging files are removed |
+| `IMAGEDROP_SWEEP_GRACE` | `3600` | Seconds before unreferenced staging files are removed |
 | `IMAGEDROP_ADVERTISED_HOST` | auto-detected | Host/IP put in the QR code and room URL |
+| `IMAGEDROP_CLEANUP_INTERVAL` | `20` | Seconds between cleanup passes |
 | `IMAGEDROP_BANNER` | `true` | Print PIN/URL banner at startup |
 
 Example: `.venv\Scripts\python main.py` with `$env:IMAGEDROP_PIN="482103"` set
@@ -109,8 +112,9 @@ virtual adapter), set `IMAGEDROP_ADVERTISED_HOST` to the PC's LAN IP address.
   it (within the 10-minute window).
 - **Port already in use** — The server refuses to start with a clear message.
   Set `IMAGEDROP_PORT` to another value, e.g. `8010`.
-- **Large videos** — Uploads stream to disk, so RAM stays flat. Make sure the
-  staging drive has room; the server keeps 100 MB free by default.
+- **Large videos** — Uploads stream to disk, so RAM stays flat. An upload
+  briefly needs twice its size in free space (a temporary copy plus the staged
+  copy), and the server keeps 100 MB free by default.
 - **Wrong URL in the QR code** — Auto-detection picked a VPN or virtual adapter.
   Set `IMAGEDROP_ADVERTISED_HOST` to the PC's real LAN IP.
 

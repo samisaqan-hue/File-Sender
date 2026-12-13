@@ -153,9 +153,11 @@ class Store:
             self._conn.commit()
 
     def list_devices(self) -> list[dict[str, Any]]:
+        """Devices with a live session (restarts leave session-less rows)."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM devices ORDER BY last_seen DESC"
+                "SELECT * FROM devices WHERE token_hash IS NOT NULL"
+                " ORDER BY last_seen DESC"
             ).fetchall()
         return [dict(r) for r in rows]
 
