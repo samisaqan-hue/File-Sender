@@ -10,7 +10,9 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
 import time
 from pathlib import Path
 
@@ -897,3 +899,24 @@ def test_dropped_download_does_not_lock_the_staged_file(tmp_path: Path):
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+
+
+# ---------------------------------------------------------------------------
+# Frontend
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_frontend_unit_tests():
+    result = subprocess.run(
+        ["node", "--test", str(Path(__file__).with_name("frontend.test.js"))],
+        capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_every_element_id_used_by_app_js_exists():
+    public = Path(main.PUBLIC_DIR)
+    used = set(re.findall(r'\$\("([^"]+)"\)', (public / "app.js").read_text("utf-8")))
+    defined = set(re.findall(r'\bid="([^"]+)"', (public / "index.html").read_text("utf-8")))
+    assert used and used <= defined, used - defined

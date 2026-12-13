@@ -165,6 +165,7 @@ function showJoin(message = "") {
   state.pollTimer = null;
   $("app-view").hidden = true;
   $("join-view").hidden = false;
+  document.title = "image-drop";
   const err = $("join-error");
   if (message) { err.textContent = message; err.hidden = false; }
   else err.hidden = true;
@@ -250,6 +251,7 @@ function applyState(data) {
   renderHistory();
   updateCountdowns();
   updateSendState();
+  notifyIncoming();
 }
 
 async function poll() {
@@ -266,6 +268,106 @@ async function poll() {
       $("online-pill").classList.add("bad");
     }
   }
+}
+
+/* -- incoming alerts ------------------------------------------------------ */
+
+const alerts = {
+  audio: null,
+  muted: false,
+  known: null, // ids of incoming transfers already seen; null until first load
+};
+
+/* Pending transfers not seen before. The first load never counts as new, so
+   reloading the page does not replay the sound. */
+function newArrivals(known, incoming) {
+  if (known === null) return [];
+  return incoming.filter((item) => item.status === "pending" && !known.has(item.id));
+}
+
+function pageTitle(incoming) {
+  const waiting = incoming.filter((item) => item.status === "pending").length;
+  return waiting ? `(${waiting}) image-drop` : "image-drop";
+}
+
+function notifyIncoming() {
+  document.title = pageTitle(state.incoming);
+  const fresh = newArrivals(alerts.known, state.incoming);
+  if (alerts.known === null) alerts.known = new Set();
+  for (const item of state.incoming) alerts.known.add(item.id);
+  if (!fresh.length) return;
+  // A sound problem must never look like a connection problem to poll().
+  try { playChime(); } catch (error) { console.warn(error); }
+}
+
+function soundReady() {
+  return Boolean(alerts.audio && alerts.audio.state === "running");
+}
+
+/* Browsers keep audio suspended until the person interacts with the page. */
+function unlockSound() {
+  if (alerts.muted) return;
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) return;
+  if (!alerts.audio) {
+    alerts.audio = new AudioContextClass();
+    alerts.audio.addEventListener("statechange", renderSound);
+  }
+  if (!soundReady()) alerts.audio.resume().catch(() => {});
+}
+
+function playChime() {
+  if (alerts.muted) return;
+  unlockSound();
+  if (!alerts.audio) return;
+  if (soundReady()) { scheduleChime(alerts.audio); return; }
+  // resume() may stay pending until a much later tap; do not chime then.
+  const asked = Date.now();
+  alerts.audio.resume().then(() => {
+    if (!alerts.muted && Date.now() - asked < 1500) scheduleChime(alerts.audio);
+  }).catch(() => {});
+}
+
+function scheduleChime(audio) {
+  [[660, 0], [880, 0.16]].forEach(([frequency, delay]) => {
+    const start = audio.currentTime + delay;
+    const tone = audio.createOscillator();
+    const volume = audio.createGain();
+    tone.frequency.value = frequency;
+    volume.gain.setValueAtTime(0.0001, start);
+    volume.gain.exponentialRampToValueAtTime(0.35, start + 0.02);
+    volume.gain.exponentialRampToValueAtTime(0.0001, start + 0.4);
+    tone.connect(volume).connect(audio.destination);
+    tone.start(start);
+    tone.stop(start + 0.42);
+  });
+}
+
+function renderSound() {
+  const button = $("sound-btn");
+  const label = alerts.muted ? "Sound alerts are off" : "Sound alerts are on";
+  button.textContent = alerts.muted ? "🔕" : "🔔";
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  button.setAttribute("aria-pressed", String(!alerts.muted));
+  const supported = Boolean(window.AudioContext || window.webkitAudioContext);
+  $("sound-hint").hidden = alerts.muted || !supported || soundReady();
+}
+
+function toggleSound() {
+  alerts.muted = !alerts.muted;
+  try { localStorage.setItem("imagedrop.muted", alerts.muted ? "1" : "0"); } catch (_) { /* ignore */ }
+  renderSound();
+  if (!alerts.muted) playChime(); // let the person hear what it sounds like
+}
+
+function initSound() {
+  try { alerts.muted = localStorage.getItem("imagedrop.muted") === "1"; } catch (_) { /* ignore */ }
+  $("sound-btn").addEventListener("click", toggleSound);
+  for (const type of ["click", "keydown", "touchend"]) {
+    document.addEventListener(type, unlockSound, { capture: true, passive: true });
+  }
+  renderSound();
 }
 
 /* -- host panel ---------------------------------------------------------- */
@@ -670,6 +772,7 @@ async function doRename(rawName) {
 /* -- boot ---------------------------------------------------------------- */
 
 async function boot() {
+  initSound(); // before joining, so the tap on "Join" also unlocks audio
   $("join-name").value = storedName();
 
   $("join-form").addEventListener("submit", async (event) => {

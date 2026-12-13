@@ -112,6 +112,14 @@ p { margin: 0; }
   vertical-align: bottom;
 }
 
+@media (max-width: 600px) {
+  .topbar { padding: 0.7rem; gap: 0.5rem; }
+  .topbar-right { gap: 0.35rem; }
+  .topbar .brand-name { display: none; }
+  #rename-btn { white-space: nowrap; }
+  #my-name { max-width: 24vw; }
+}
+
 .pill {
   display: inline-flex; align-items: center; gap: 0.4rem;
   padding: 0.25rem 0.65rem; border-radius: 999px;
@@ -125,6 +133,12 @@ p { margin: 0; }
 .pill.subtle::before { display: none; }
 .pill.bad { color: var(--bad); border-color: rgba(241, 109, 109, 0.4); }
 .pill.bad::before { background: var(--bad); }
+
+.sound-hint {
+  padding: 0.5rem 1rem; text-align: center; font-size: 0.85rem;
+  color: var(--warn); background: var(--bg-soft);
+  border-bottom: 1px solid var(--line);
+}
 
 /* -- forms --------------------------------------------------------------- */
 

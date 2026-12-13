@@ -7,6 +7,7 @@ then downloads. Nothing touches the internet.
 
 - Targeted sends with **Accept / Decline** (multi-recipient supported)
 - Photos, videos, or any file type — no size cap (free disk space is checked)
+- A sound and a "(2) image-drop" tab title when something arrives
 - Browser UI with QR code + PIN; nothing to install on phones
 - Files stage on your PC and are deleted when delivered, declined, or after
   10 minutes
@@ -115,6 +116,10 @@ virtual adapter), set `IMAGEDROP_ADVERTISED_HOST` to the PC's LAN IP address.
 - **Prompt never appeared on iPhone** — Safari pauses background tabs. Keep the
   page open while expecting a transfer; pending requests show up when you reopen
   it (within the 10-minute window).
+- **No sound when a file arrives** — Browsers block sound until you tap or click
+  the page once. Also check the bell button at the top, and on iPhone the
+  silent switch. A tab left in the background for a while may only check for new
+  files once a minute, so the sound can be late.
 - **Port already in use** — The server refuses to start with a clear message.
   Set `IMAGEDROP_PORT` to another value, e.g. `8010`.
 - **Large videos** — Uploads stream to disk, so RAM stays flat. An upload
