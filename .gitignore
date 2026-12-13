@@ -6,3 +6,4 @@ image-drop.db
 image-drop.db-wal
 image-drop.db-shm
 *.pyc
+opencode-*
