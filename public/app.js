@@ -169,6 +169,7 @@ function showJoin(message = "") {
   $("app-view").hidden = true;
   $("join-view").hidden = false;
   document.title = "image-drop";
+  alerts.knownDevices = null; // whoever is there on rejoining is not news
   const err = $("join-error");
   if (message) { err.textContent = message; err.hidden = false; }
   else err.hidden = true;
@@ -254,7 +255,7 @@ function applyState(data) {
   renderHistory();
   updateCountdowns();
   updateSendState();
-  notifyIncoming();
+  notifyRoom();
 }
 
 async function poll() {
@@ -279,7 +280,25 @@ const alerts = {
   audio: null,
   muted: false,
   known: null, // ids of incoming transfers already seen; null until first load
+  knownDevices: null, // same for devices in the room
 };
+
+/* [frequency, start, length] per note. A soft falling ding-dong for someone
+   joining, a bright rising pair, played twice, for a file to answer. */
+const CHIMES = {
+  join: { wave: "triangle", volume: 0.3, length: 0.8, notes: [[523, 0, 0.5], [392, 0.2, 0.7]] },
+  file: {
+    wave: "sine", volume: 0.35, length: 1.0,
+    notes: [[660, 0, 0.3], [880, 0.15, 0.4], [660, 0.55, 0.3], [880, 0.7, 0.4]],
+  },
+};
+
+/* Devices that joined since the last look. Someone whose phone slept and came
+   back is still known, so only a real join counts. */
+function newDevices(known, devices) {
+  if (known === null) return [];
+  return devices.filter((device) => !device.is_self && !known.has(device.id));
+}
 
 /* Pending transfers not seen before. The first load never counts as new, so
    reloading the page does not replay the sound. */
@@ -293,14 +312,27 @@ function pageTitle(incoming) {
   return waiting ? `(${waiting}) image-drop` : "image-drop";
 }
 
+function notifyRoom() {
+  const joined = newDevices(alerts.knownDevices, state.devices);
+  if (alerts.knownDevices === null) alerts.knownDevices = new Set();
+  for (const device of state.devices) alerts.knownDevices.add(device.id);
+  for (const device of joined) toast(`${device.name} joined`, "good");
+  const fileArrived = notifyIncoming();
+
+  // A sound problem must never look like a connection problem to poll().
+  try {
+    if (joined.length) playChime("join");
+    if (fileArrived) playChime("file", joined.length ? CHIMES.join.length : 0);
+  } catch (error) { console.warn(error); }
+}
+
+/* Updates the tab title; true when a new file is waiting for an answer. */
 function notifyIncoming() {
   document.title = pageTitle(state.incoming);
   const fresh = newArrivals(alerts.known, state.incoming);
   if (alerts.known === null) alerts.known = new Set();
   for (const item of state.incoming) alerts.known.add(item.id);
-  if (!fresh.length) return;
-  // A sound problem must never look like a connection problem to poll().
-  try { playChime(); } catch (error) { console.warn(error); }
+  return fresh.length > 0;
 }
 
 function soundReady() {
@@ -319,30 +351,32 @@ function unlockSound() {
   if (!soundReady()) alerts.audio.resume().catch(() => {});
 }
 
-function playChime() {
+function playChime(kind, delay = 0) {
   if (alerts.muted) return;
   unlockSound();
   if (!alerts.audio) return;
-  if (soundReady()) { scheduleChime(alerts.audio); return; }
+  if (soundReady()) { scheduleChime(alerts.audio, kind, delay); return; }
   // resume() may stay pending until a much later tap; do not chime then.
   const asked = Date.now();
   alerts.audio.resume().then(() => {
-    if (!alerts.muted && Date.now() - asked < 1500) scheduleChime(alerts.audio);
+    if (!alerts.muted && Date.now() - asked < 1500) scheduleChime(alerts.audio, kind, delay);
   }).catch(() => {});
 }
 
-function scheduleChime(audio) {
-  [[660, 0], [880, 0.16]].forEach(([frequency, delay]) => {
-    const start = audio.currentTime + delay;
+function scheduleChime(audio, kind, delay) {
+  const chime = CHIMES[kind];
+  chime.notes.forEach(([frequency, offset, length]) => {
+    const start = audio.currentTime + delay + offset;
     const tone = audio.createOscillator();
     const volume = audio.createGain();
+    tone.type = chime.wave;
     tone.frequency.value = frequency;
     volume.gain.setValueAtTime(0.0001, start);
-    volume.gain.exponentialRampToValueAtTime(0.35, start + 0.02);
-    volume.gain.exponentialRampToValueAtTime(0.0001, start + 0.4);
+    volume.gain.exponentialRampToValueAtTime(chime.volume, start + 0.02);
+    volume.gain.exponentialRampToValueAtTime(0.0001, start + length);
     tone.connect(volume).connect(audio.destination);
     tone.start(start);
-    tone.stop(start + 0.42);
+    tone.stop(start + length + 0.02);
   });
 }
 
@@ -361,7 +395,7 @@ function toggleSound() {
   alerts.muted = !alerts.muted;
   try { localStorage.setItem("imagedrop.muted", alerts.muted ? "1" : "0"); } catch (_) { /* ignore */ }
   renderSound();
-  if (!alerts.muted) playChime(); // let the person hear what it sounds like
+  if (!alerts.muted) playChime("file"); // let the person hear what it sounds like
 }
 
 function initSound() {

@@ -9,7 +9,8 @@ then downloads. Nothing touches the internet.
 - Got several files at once? Tick the ones you want, accept them together, and
   download them as one zip, or handle each file on its own
 - Photos, videos, or any file type — no size cap (free disk space is checked)
-- A sound and a "(2) image-drop" tab title when something arrives
+- One sound when someone joins the room, and a different one, plus a
+  "(2) image-drop" tab title, on the device being sent a file
 - Browser UI with QR code + PIN; nothing to install on phones
 - Files stage on your PC and are deleted when delivered, declined, or after
   10 minutes

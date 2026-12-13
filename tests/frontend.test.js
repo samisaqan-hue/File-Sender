@@ -42,7 +42,7 @@ function loadWithSound({ state = "running", broken = false } = {}) {
   const app = load();
   const nodes = {};
   app.document.getElementById = (id) => (nodes[id] ||= { setAttribute() {}, hidden: false });
-  app.chimes = 0;
+  app.played = [];
   app.AudioContext = class {
     constructor() {
       if (broken) throw new Error("no audio device");
@@ -51,10 +51,14 @@ function loadWithSound({ state = "running", broken = false } = {}) {
     addEventListener() {}
     resume() { return new Promise(() => {}); }
   };
-  vm.runInContext("scheduleChime = () => { chimes += 1; };", app);
+  vm.runInContext("scheduleChime = (audio, kind, delay) => { played.push(delay ? `${kind} after ${delay}s` : kind); }; toast = () => {};", app);
   app.receive = (list) => {
     app.incomingNow = list;
-    vm.runInContext("state.incoming = incomingNow; notifyIncoming();", app);
+    vm.runInContext("state.incoming = incomingNow; notifyRoom();", app);
+  };
+  app.room = (ids) => {
+    app.devicesNow = ids.map((id) => ({ id, name: id, is_self: id === "me" }));
+    vm.runInContext("state.devices = devicesNow; notifyRoom();", app);
   };
   return app;
 }
@@ -62,11 +66,11 @@ function loadWithSound({ state = "running", broken = false } = {}) {
 test("chimes once per arrival, never for what was there on load", () => {
   const app = loadWithSound();
   app.receive([item("a")]);
-  assert.equal(app.chimes, 0);
+  assert.deepEqual(app.played, []);
   app.receive([item("a"), item("b"), item("c")]);
-  assert.equal(app.chimes, 1);
+  assert.deepEqual(app.played, ["file"]);
   app.receive([item("a"), item("b"), item("c")]);
-  assert.equal(app.chimes, 1);
+  assert.deepEqual(app.played, ["file"]);
   assert.equal(app.document.title, "(3) image-drop");
 });
 
@@ -75,12 +79,12 @@ test("muted or still-blocked audio stays silent", () => {
   muted.receive([]);
   vm.runInContext("alerts.muted = true", muted);
   muted.receive([item("a")]);
-  assert.equal(muted.chimes, 0);
+  assert.deepEqual(muted.played, []);
 
   const blocked = loadWithSound({ state: "suspended" });
   blocked.receive([]);
   blocked.receive([item("a")]);
-  assert.equal(blocked.chimes, 0);
+  assert.deepEqual(blocked.played, []);
 });
 
 test("a broken audio device does not break the page", () => {
@@ -101,4 +105,21 @@ test("batches keep their files together and respect unticked ones", () => {
   assert.deepEqual(plain(app.pickedIn(groups[0], new Set(["d"]))),
     { all: false, some: true, pending: ["a"], accepted: ["c"] });
   assert.equal(app.zipUrl("1", ["a", "c"]), "/api/batches/1/zip?ids=a,c");
+});
+
+test("joining plays its own sound, once per device", () => {
+  const app = loadWithSound();
+  app.room(["me", "pc"]); // already there on load
+  assert.deepEqual(app.played, []);
+  app.room(["me", "pc", "phone"]);
+  assert.deepEqual(app.played, ["join"]);
+  app.room(["me", "pc"]); // left, then came back
+  app.room(["me", "pc", "phone"]);
+  assert.deepEqual(app.played, ["join"]);
+
+  // Someone joins and sends a file before the next look: both are heard.
+  app.incomingNow = [item("a")];
+  vm.runInContext("state.incoming = incomingNow", app);
+  app.room(["me", "pc", "phone", "tablet"]);
+  assert.deepEqual(app.played, ["join", "join", "file after 0.8s"]);
 });

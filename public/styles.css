@@ -360,6 +360,7 @@ video.thumb { background: #000; }
   display: grid; gap: 0.5rem; z-index: 50; width: min(420px, calc(100% - 2rem));
 }
 .toast {
+  overflow-wrap: anywhere;
   background: var(--card-2); border: 1px solid var(--line);
   border-left: 3px solid var(--accent);
   padding: 0.65rem 0.8rem; border-radius: 10px; font-size: 0.9rem;

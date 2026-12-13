@@ -1042,3 +1042,45 @@ def test_zip_names_are_unique_and_extractable():
     assert main.zip_entry_names(
         ["IMG.jpg", "img.JPG", "IMG.jpg", "a:b?.txt", "con.txt", "IMG (2).jpg"]
     ) == ["IMG.jpg", "img (2).JPG", "IMG (3).jpg", "a_b_.txt", "_con.txt", "IMG (2) (2).jpg"]
+
+
+def test_unanswered_files_are_deleted_after_ten_minutes(tmp_path: Path, monkeypatch):
+    """With the default timeout, and by the background cleanup alone."""
+    app = make_app(
+        tmp_path, cleanup_interval=0.05, transfer_timeout=Settings().transfer_timeout
+    )
+    clock, offset = time.time, {"s": 0.0}
+    monkeypatch.setattr(main.time, "time", lambda: clock() + offset["s"])
+    with TestClient(app) as client:
+        alice, bob = join(client, app, "Alice"), join(client, app, "Bob")
+        send_batch(alice, [bob], [("a.txt", b"1"), ("b.txt", b"2"), ("c.txt", b"3")])
+        items = by_name(bob)
+        bulk(bob, "accept", [items["a.txt"]["id"]])
+        bob.download(items["a.txt"]["id"])
+
+        offset["s"] = 9 * 60 + 50
+        time.sleep(0.3)
+        assert len(staged_files(app)) == 2
+        assert set(by_name(bob)) == {"b.txt", "c.txt"}
+
+        offset["s"] = 10 * 60 + 1
+        deadline = clock() + 10
+        while staged_files(app) and clock() < deadline:
+            time.sleep(0.02)
+        assert staged_files(app) == []
+        assert bob.state()["incoming"] == []
+        history = {h["file"]["name"]: h["status"] for h in bob.state()["history"]}
+        assert history == {"a.txt": "downloaded", "b.txt": "expired", "c.txt": "expired"}
+
+
+def test_someone_elses_download_does_not_keep_an_offer_open(client: TestClient, app: main.FastAPI):
+    alice, bob, carol = (join(client, app, n) for n in ("Alice", "Bob", "Carol"))
+    send_single(alice, [bob, carol])
+    bobs, carols = (d.state()["incoming"][0]["id"] for d in (bob, carol))
+    bob.accept(bobs)
+    store, active = app.state.store, app.state.active_downloads
+    active.add(store.get_transfer(bobs)["file_id"])  # Bob is mid-download
+    store.expire_overdue(time.time() + 601, active)
+    assert store.get_transfer(carols)["status"] == "expired"
+    assert store.get_transfer(bobs)["status"] == "accepted"
+    assert len(staged_files(app)) == 1

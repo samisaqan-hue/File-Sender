@@ -337,14 +337,23 @@ class Store:
     def expire_overdue(
         self, now: float, exclude_file_ids: Iterable[str] = ()
     ) -> int:
+        """Expire what ran out of time.
+
+        Accepted transfers of ``exclude_file_ids`` (being downloaded right now)
+        may finish; transfers nobody accepted always expire on time.
+        """
         excluded = set(exclude_file_ids)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, file_id FROM transfers"
+                "SELECT id, file_id, status FROM transfers"
                 " WHERE status IN ('pending', 'accepted') AND expires_at <= ?",
                 (now,),
             ).fetchall()
-            ids = [r["id"] for r in rows if r["file_id"] not in excluded]
+            ids = [
+                r["id"]
+                for r in rows
+                if r["status"] == "pending" or r["file_id"] not in excluded
+            ]
             if not ids:
                 return 0
             placeholders = ",".join("?" for _ in ids)
