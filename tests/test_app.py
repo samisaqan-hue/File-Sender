@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -26,6 +27,7 @@ import uvicorn
 from fastapi.testclient import TestClient
 
 import main
+import net
 from config import Settings, load_settings
 
 PIN = "123456"
@@ -46,6 +48,8 @@ def make_app(tmp_path: Path, **overrides) -> main.FastAPI:
         cleanup_interval=3600.0,
         online_window=120.0,
         preflight_bind=False,
+        https_port=0,
+        cert_dir=tmp_path / "certs",
     )
     for key, value in overrides.items():
         setattr(settings, key, value)
@@ -1084,3 +1088,91 @@ def test_someone_elses_download_does_not_keep_an_offer_open(client: TestClient, 
     assert store.get_transfer(carols)["status"] == "expired"
     assert store.get_transfer(bobs)["status"] == "accepted"
     assert len(staged_files(app)) == 1
+
+
+# ---------------------------------------------------------------------------
+# Stop button
+# ---------------------------------------------------------------------------
+
+
+def test_only_the_host_can_stop_the_server(client: TestClient, app: main.FastAPI):
+    calls = []
+    host, phone = join_host(client, app), join(client, app, "Phone")
+    assert host.state()["room"]["can_stop"] is False
+    assert host.req("POST", "/api/admin/stop").status_code == 409
+    app.state.request_stop = lambda: calls.append(1)
+    assert host.state()["room"]["can_stop"] is True
+    assert phone.req("POST", "/api/admin/stop").status_code == 403
+    assert client.post("/api/admin/stop").status_code == 401
+    foreign = host.req("POST", "/api/admin/stop", headers={"Origin": "http://evil.example"})
+    assert foreign.status_code == 403
+    assert calls == []
+    assert host.req("POST", "/api/admin/stop").status_code == 200
+    assert calls == [1]
+
+
+# ---------------------------------------------------------------------------
+# Saving to iPhone Photos
+# ---------------------------------------------------------------------------
+
+
+def test_keep_holds_the_file_until_it_is_saved(client: TestClient, app: main.FastAPI):
+    alice, bob, eve = (join(client, app, n) for n in ("Alice", "Bob", "Eve"))
+    send_single(alice, [bob], payload=b"jpeg", name="a.jpg", mime="image/jpeg")
+    transfer_id = bob.state()["incoming"][0]["id"]
+    url = f"/api/transfers/{transfer_id}/download?keep=1"
+    assert bob.req("GET", url).status_code == 409  # accepting still comes first
+    assert bulk(bob, "saved", [transfer_id]).json() == {"done": 0, "skipped": 1}
+
+    bob.accept(transfer_id)
+    for _ in range(2):
+        assert bob.req("GET", url).content == b"jpeg"
+    assert bob.state()["incoming"][0]["status"] == "accepted"
+    assert bulk(eve, "saved", [transfer_id]).status_code == 403
+    assert bulk(bob, "saved", [transfer_id]).json() == {"done": 1, "skipped": 0}
+    assert staged_files(app) == []
+    assert alice.state()["history"][0]["status"] == "downloaded"
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def test_https_shares_the_session_and_stops_with_the_server(tmp_path: Path):
+    port = free_port()
+    app = make_app(tmp_path, host="127.0.0.1", https_port=port)
+    with live_server(app) as client:
+        phone = join(client, app, "Phone")
+        assert phone.state()["https_port"] == port
+        trust = ssl.create_default_context(cafile=str(tmp_path / "certs" / "cert.pem"))
+        with httpx.Client(base_url=f"https://127.0.0.1:{port}", verify=trust) as secure:
+            response = secure.get(
+                "/api/state", headers={"Cookie": f"{COOKIE}={phone.token}"}
+            )
+            assert response.json()["me"]["id"] == phone.id
+    main.ensure_port_free("127.0.0.1", port)
+
+
+def test_server_works_without_https(tmp_path: Path, capsys):
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        app = make_app(tmp_path, host="127.0.0.1", https_port=other.getsockname()[1])
+        with live_server(app) as client:
+            assert join(client, app, "Phone").state()["https_port"] is None
+    assert "Photos is off" in capsys.readouterr().err
+
+
+def test_certificate_is_reused_until_the_address_changes(tmp_path: Path):
+    cert, key = net.ensure_certificate(tmp_path, ["192.168.1.5"])
+    first = cert.read_bytes()
+    net.ensure_certificate(tmp_path, ["192.168.1.5"])
+    assert cert.read_bytes() == first
+    net.ensure_certificate(tmp_path, ["192.168.1.6"])
+    second = cert.read_bytes()
+    assert second != first
+    key.write_text("damaged")
+    net.ensure_certificate(tmp_path, ["192.168.1.6"])
+    assert cert.read_bytes() != second

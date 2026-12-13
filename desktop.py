@@ -33,6 +33,8 @@ class ServerController:
 
     def __init__(self, make_settings: Callable[[], Settings] = load_settings):
         self._make_settings = make_settings
+        # Called when the host presses "Stop server" on the page.
+        self.on_stop_request: Callable[[], None] = self.stop
         self._lock = threading.RLock()
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
@@ -65,6 +67,10 @@ class ServerController:
             settings.banner = False  # no terminal to print it to
             main.ensure_port_free(settings.host, settings.port)
             self._app = main.create_app(settings)
+            # Stopping waits for running requests, including the one asking.
+            self._app.state.request_stop = lambda: threading.Thread(
+                target=self.on_stop_request, daemon=True
+            ).start()
             self._server = uvicorn.Server(
                 uvicorn.Config(
                     self._app,
@@ -218,6 +224,8 @@ def run_tray(open_browser: bool) -> int:
         icon.stop()
 
     def ready(icon) -> None:
+        # Quit completely, so opening the shortcut again simply starts it.
+        controller.on_stop_request = lambda: quit_app(icon)
         icon.visible = True
         refresh(icon)
         if open_browser:

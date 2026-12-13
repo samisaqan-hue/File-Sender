@@ -21,7 +21,7 @@ import time
 import uuid
 import zipfile
 from collections import defaultdict, deque
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
 from urllib.parse import quote, urlsplit
@@ -193,7 +193,7 @@ class RenameBody(BaseModel):
 
 
 class BulkBody(BaseModel):
-    action: Literal["accept", "decline"]
+    action: Literal["accept", "decline", "saved"]
     ids: list[str] = Field(min_length=1, max_length=1000)
 
 
@@ -410,11 +410,60 @@ def startup_banner(app: FastAPI) -> None:
     sys.stdout.flush()
 
 
+class _SecondServer(uvicorn.Server):
+    """Leaves Ctrl+C handling to the main server."""
+
+    def capture_signals(self):
+        return nullcontext()
+
+
+async def start_https(app: FastAPI) -> tuple[uvicorn.Server, asyncio.Task] | None:
+    """Serve the same app over HTTPS too. The app works without it."""
+    settings: Settings = app.state.settings
+    if not settings.https_port:
+        return None
+    try:
+        ensure_port_free(settings.host, settings.https_port)
+        hosts = [h for h in (app.state.lan_ip, app.state.advertised_host) if h]
+        cert, key = net.ensure_certificate(settings.cert_dir, hosts)
+        server = _SecondServer(
+            uvicorn.Config(
+                app,
+                host=settings.host,
+                port=settings.https_port,
+                ssl_certfile=str(cert),
+                ssl_keyfile=str(key),
+                lifespan="off",  # the main server already ran it
+                log_level="warning",
+                access_log=False,
+                timeout_graceful_shutdown=3,
+            )
+        )
+
+        async def serve() -> None:
+            # A failed bind calls sys.exit(), which must not end the main server.
+            with suppress(SystemExit):
+                await server.serve()
+
+        task = asyncio.create_task(serve())
+        while not server.started and not task.done():
+            await asyncio.sleep(0.02)
+        if not server.started:
+            raise RuntimeError("could not listen")
+    except Exception as exc:
+        print(f"  [image-drop] Saving to iPhone Photos is off: {exc}", file=sys.stderr)
+        return None
+    app.state.https_port = settings.https_port
+    return server, task
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings: Settings = app.state.settings
     store: Store = app.state.store
     task: asyncio.Task | None = None
+    https: tuple[uvicorn.Server, asyncio.Task] | None = None
+    app.state.https_port = None
 
     try:
         if settings.preflight_bind:
@@ -439,8 +488,13 @@ async def lifespan(app: FastAPI):
             startup_banner(app)
 
         task = asyncio.create_task(cleanup_loop(app))
+        https = await start_https(app)
         yield
     finally:
+        if https is not None:
+            https[0].should_exit = True
+            with suppress(Exception):
+                await https[1]
         if task is not None:
             task.cancel()
             with suppress(asyncio.CancelledError):
@@ -467,6 +521,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = settings
     app.state.store = Store(settings.db_path)
+    # Set by whoever runs the server; lets the host page stop it.
+    app.state.request_stop = None
 
     # -- middleware -------------------------------------------------------
 
@@ -732,12 +788,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "history": history,
             "server_now": now,
             "transfer_timeout": settings.transfer_timeout,
+            "https_port": app_state.https_port,
         }
         if device.get("is_host"):
             payload["room"] = {
                 "pin": app_state.pin,
                 "url": f"http://{app_state.advertised_host or '127.0.0.1'}:{settings.port}",
                 "qr": "/api/qr",
+                "can_stop": app_state.request_stop is not None,
             }
         return payload
 
@@ -1001,7 +1059,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body: BulkBody,
         device: dict = Depends(require_device),
     ) -> dict:
-        """Accept or decline several transfers at once.
+        """Accept, decline or mark as saved several transfers at once.
+
+        "saved" ends a ``?keep=1`` download once the device has really stored
+        the file.
 
         Transfers that were already handled, canceled or expired are skipped,
         so one stale file never blocks the rest of a batch.
@@ -1021,12 +1082,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 changed = store.set_transfer_status(
                     transfer["id"], "declined", now, expected=("pending",)
                 )
+            elif body.action == "saved":
+                changed = store.mark_downloaded(transfer["id"], now)
             else:
                 changed = transfer["expires_at"] > now and store.mark_accepted(
                     transfer["id"], now
                 )
             done += bool(changed)
-        if body.action == "decline":
+        if body.action != "accept":
             with suppress(Exception):
                 cleanup_once(request.app)
         return {"done": done, "skipped": len(ids) - done}
@@ -1079,6 +1142,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         transfer_id: str,
         request: Request,
         inline: int = 0,
+        keep: int = 0,
         device: dict = Depends(require_device),
     ):
         state = request.app.state
@@ -1157,6 +1221,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         covered_full = size == 0 or (start == 0 and end == size - 1)
         should_mark = (
             attachment
+            and not keep
             and transfer["status"] == "accepted"
             and covered_full
         )
@@ -1320,6 +1385,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict:
         return cleanup_once(request.app)
 
+    @app.post("/api/admin/stop")
+    def admin_stop(request: Request, device: dict = Depends(require_host)) -> dict:
+        request_stop = request.app.state.request_stop
+        if request_stop is None:
+            raise HTTPException(
+                status_code=409, detail="Stop the server where it was started"
+            )
+        request_stop()
+        return {"ok": True}
+
     return app
 
 
@@ -1336,13 +1411,24 @@ def main() -> None:
         print(f"\n  [image-drop] {exc}\n")
         raise SystemExit(1)
     app = create_app(settings)
-    uvicorn.run(
-        app,
-        host=settings.host,
-        port=settings.port,
-        log_level="info",
-        access_log=False,
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host=settings.host,
+            port=settings.port,
+            log_level="info",
+            access_log=False,
+            # Do not let an unfinished download block stopping.
+            timeout_graceful_shutdown=3,
+        )
     )
+
+    def request_stop() -> None:
+        server.should_exit = True
+
+    app.state.request_stop = request_stop
+    with suppress(KeyboardInterrupt):
+        server.run()
 
 
 class _LazyApp:

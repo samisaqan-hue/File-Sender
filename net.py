@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import datetime
+import ipaddress
 import socket
 import sys
 from io import StringIO
+from pathlib import Path
 
 import qrcode
 import qrcode.image.svg
@@ -64,6 +67,71 @@ def _is_private_ipv4(addr: str) -> bool:
 def room_url(ip: str | None, port: int) -> str:
     host = ip or "127.0.0.1"
     return f"http://{host}:{port}"
+
+
+def ensure_certificate(folder: Path, hosts: list[str]) -> tuple[Path, Path]:
+    """Self-signed certificate covering ``hosts``; returns (cert, key) paths.
+
+    Reused between runs so a phone that accepted it once is not asked again,
+    and replaced when the PC's address changes or it is about to expire.
+    """
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    cert_path, key_path = folder / "cert.pem", folder / "key.pem"
+    names: list[x509.GeneralName] = []
+    for host in dict.fromkeys([*hosts, "127.0.0.1", "localhost"]):
+        try:
+            names.append(x509.IPAddress(ipaddress.ip_address(host)))
+        except ValueError:
+            names.append(x509.DNSName(host))
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    day = datetime.timedelta(days=1)
+    try:
+        current = x509.load_pem_x509_certificate(cert_path.read_bytes())
+        covered = current.extensions.get_extension_for_class(
+            x509.SubjectAlternativeName
+        ).value
+        key = serialization.load_pem_private_key(key_path.read_bytes(), None)
+        if (
+            all(name in covered for name in names)
+            and current.not_valid_after_utc > now + 7 * day
+            and key.public_key() == current.public_key()
+        ):
+            return cert_path, key_path
+    except (OSError, ValueError, x509.ExtensionNotFound):
+        pass  # missing or damaged: make a new one
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "WiFi File Sender")])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - day)
+        .not_valid_after(now + 390 * day)
+        .add_extension(x509.SubjectAlternativeName(names), critical=False)
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False
+        )
+        .sign(key, hashes.SHA256())
+    )
+    folder.mkdir(parents=True, exist_ok=True)
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    return cert_path, key_path
 
 
 def qr_svg(data: str) -> bytes:

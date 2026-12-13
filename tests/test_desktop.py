@@ -6,6 +6,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -28,6 +29,7 @@ def controller(tmp_path: Path, port: int):
         lambda: Settings(
             host="127.0.0.1",
             port=port,
+            https_port=0,
             storage_dir=tmp_path / "storage",
             db_path=tmp_path / "image-drop.db",
         )
@@ -166,3 +168,16 @@ def test_relaunch_uses_the_program_the_firewall_knows(monkeypatch):
     assert Path(args[0]).name == "python.exe"
     assert args[2:] == ["--tray", "--no-browser"]
     assert options["creationflags"] == subprocess.CREATE_NO_WINDOW
+
+
+def test_stop_button_on_the_page_stops_the_server(controller, port):
+    controller.start()
+    base, token = controller.host_page.split("/?host=")
+    with httpx.Client(base_url=base) as page:
+        page.post("/api/join-host", json={"token": token})
+        assert page.post("/api/admin/stop").json() == {"ok": True}
+    deadline = time.time() + 10
+    while controller.running and time.time() < deadline:
+        time.sleep(0.05)
+    assert not controller.running
+    assert not desktop.is_image_drop(f"http://127.0.0.1:{port}")

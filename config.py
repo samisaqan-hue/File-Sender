@@ -65,6 +65,11 @@ class Settings:
     host: str = "0.0.0.0"
     port: int = 8000
 
+    # Second, encrypted address. iPhones only let secure pages hand pictures to
+    # the Photos app. 0 turns it off.
+    https_port: int = 8443
+    cert_dir: Path = BASE_DIR / "certs"
+
     base_dir: Path = BASE_DIR
     storage_dir: Path = BASE_DIR / "storage"
     db_path: Path = BASE_DIR / "image-drop.db"
@@ -117,6 +122,7 @@ class Settings:
     def __post_init__(self) -> None:
         self.storage_dir = Path(self.storage_dir)
         self.db_path = Path(self.db_path)
+        self.cert_dir = Path(self.cert_dir)
 
 
 def load_settings() -> Settings:
@@ -125,6 +131,7 @@ def load_settings() -> Settings:
 
     settings.host = _env_opt_str("IMAGEDROP_HOST") or settings.host
     settings.port = _env_int("IMAGEDROP_PORT", settings.port)
+    settings.https_port = _env_int("IMAGEDROP_HTTPS_PORT", settings.https_port)
 
     storage = _env_opt_str("IMAGEDROP_STORAGE_DIR")
     if storage:

@@ -303,6 +303,13 @@ video.thumb { background: #000; }
   border: 1px solid var(--accent); border-radius: 14px;
   padding: 0.7rem; display: grid; gap: 0.7rem; min-width: 0;
 }
+.photos-setup {
+  font-size: 0.87rem; padding: 0.7rem; border-radius: 10px;
+  background: var(--bg-soft); border: 1px solid var(--line);
+}
+.photos-setup a { color: var(--accent); }
+#photos-dialog h3 { margin-bottom: 0.6rem; }
+#photos-dialog .dlg-actions { margin-top: 1rem; }
 .batch-bar { display: grid; gap: 0.6rem; }
 .batch-all {
   display: flex; align-items: center; gap: 0.6rem; cursor: pointer;

@@ -129,6 +129,113 @@ function downloadUrl(transferId, inline = false) {
   return `/api/transfers/${encodeURIComponent(transferId)}/download${inline ? "?inline=1" : ""}`;
 }
 
+/* -- saving to the iPhone Photos app --------------------------------------
+
+   A web page cannot write to Photos. It can hand files to the iPhone's share
+   sheet, whose "Save Image" / "Save Video" goes straight to Photos, but only
+   on an HTTPS page and only right after a tap. */
+
+function isIPhone(nav) {
+  return /iPhone|iPad|iPod/.test(nav.userAgent || "")
+    || (/Macintosh/.test(nav.userAgent || "") && nav.maxTouchPoints > 1); // iPad
+}
+
+function isPhotoOrVideo(item) {
+  const mime = (item.file.mime || "").toLowerCase();
+  return /^(image|video)\//.test(mime) && mime !== "image/svg+xml";
+}
+
+function canSavePhotos() {
+  return isIPhone(navigator) && window.isSecureContext && typeof navigator.canShare === "function";
+}
+
+const photos = { run: 0, files: [], ids: [] };
+
+async function saveToPhotos(items) {
+  const run = ++photos.run;
+  photos.files = [];
+  photos.ids = [];
+  const status = $("photos-status");
+  $("photos-save").hidden = true;
+  status.textContent = "Getting ready…";
+  if (!$("photos-dialog").open) $("photos-dialog").showModal();
+  try {
+    const pending = items.filter((item) => item.status === "pending").map((item) => item.id);
+    if (pending.length) await postJSON("/api/transfers/bulk", { action: "accept", ids: pending });
+    for (const [index, item] of items.entries()) {
+      if (run !== photos.run) return;
+      status.textContent = `Getting ${index + 1} of ${items.length} from the host PC…`;
+      // keep=1: the PC keeps its copy until the share sheet has finished.
+      const response = await fetch(`${downloadUrl(item.id)}?keep=1`, { credentials: "same-origin" });
+      if (!response.ok) continue; // canceled or expired meanwhile
+      const blob = await response.blob();
+      if (run !== photos.run) return;
+      photos.files.push(new File([blob], item.file.name, { type: item.file.mime }));
+      photos.ids.push(item.id);
+    }
+    if (!photos.files.length) {
+      status.textContent = "These files are no longer available.";
+    } else if (!navigator.canShare({ files: photos.files })) {
+      status.textContent = "This phone cannot save these to Photos. Close this and use Download instead.";
+    } else {
+      await sharePhotos();
+    }
+  } catch (error) {
+    if (run !== photos.run) return;
+    if (error instanceof AuthError) closePhotos();
+    else status.textContent = "Could not get the files. Close this and try again.";
+  }
+}
+
+async function sharePhotos() {
+  const run = photos.run;
+  const { files, ids } = photos;
+  try {
+    await navigator.share({ files });
+  } catch (_) {
+    // The tap was too long ago (large files), or the sheet was dismissed.
+    if (run !== photos.run) return;
+    const choice = files.length > 1 ? `"Save ${files.length} Items"` : '"Save Image" or "Save Video"';
+    $("photos-status").textContent = `Ready. Tap the button, then choose ${choice}.`;
+    $("photos-save").hidden = false;
+    return;
+  }
+  if (run === photos.run) closePhotos();
+  try {
+    await postJSON("/api/transfers/bulk", { action: "saved", ids });
+  } catch (error) { console.warn(error); } // the PC's copy then simply expires
+  refreshNow();
+}
+
+function closePhotos() {
+  photos.run += 1; // stops a download that is still going
+  photos.files = [];
+  photos.ids = [];
+  if ($("photos-dialog").open) $("photos-dialog").close();
+}
+
+const HTTPS_COOKIE = "imagedrop_https=1";
+
+/* Offer the secure page to iPhones. Once it has worked, go there directly.
+   Cookies are shared between both addresses, so this also keeps the session. */
+function setUpPhotos(data) {
+  if (!isIPhone(navigator)) return;
+  if (window.isSecureContext) {
+    document.cookie = `${HTTPS_COOKIE}; max-age=31536000; path=/; samesite=lax`;
+    return;
+  }
+  $("photos-setup").hidden = !data.https_port;
+  if (!data.https_port) return;
+  const link = $("photos-link");
+  link.href = `https://${location.hostname}:${data.https_port}/`;
+  let tried = true;
+  try {
+    tried = sessionStorage.getItem("imagedrop.https") === "1";
+    sessionStorage.setItem("imagedrop.https", "1");
+  } catch (_) { /* without storage, never redirect: it could loop */ }
+  if (!tried && document.cookie.includes(HTTPS_COOKIE)) location.replace(link.href);
+}
+
 /* -- API ----------------------------------------------------------------- */
 
 async function api(path, options = {}, allowAuthRedirect = true) {
@@ -186,6 +293,7 @@ function showApp() {
 
 function startApp(data) {
   showApp();
+  setUpPhotos(data);
   applyState(data);
   if (!state.pollTimer) {
     state.pollTimer = setInterval(poll, 2000);
@@ -233,6 +341,7 @@ function rememberName(name) {
 /* -- state --------------------------------------------------------------- */
 
 function applyState(data) {
+  if (state.stopped) return; // a late answer from before the stop
   state.me = data.me;
   state.devices = data.devices || [];
   state.incoming = data.incoming || [];
@@ -413,6 +522,7 @@ function renderHostPanel() {
   const panel = $("host-panel");
   if (!state.room) { panel.hidden = true; return; }
   panel.hidden = false;
+  $("stop-server").hidden = !state.room.can_stop;
   const sig = `${state.room.pin}|${state.room.url}`;
   if (state.signatures.host !== sig) {
     state.signatures.host = sig;
@@ -420,6 +530,25 @@ function renderHostPanel() {
     $("host-url").textContent = state.room.url;
     const qrSrc = state.room.qr || "/api/qr";
     $("host-qr-img").src = `${qrSrc}?pin=${encodeURIComponent(state.room.pin)}`;
+  }
+}
+
+async function stopServer() {
+  if (!window.confirm(
+    "Stop the server? Everyone is disconnected and unfinished transfers are canceled.")) return;
+  const button = $("stop-server");
+  button.disabled = true;
+  try {
+    await postJSON("/api/admin/stop", {});
+    clearInterval(state.pollTimer);
+    clearInterval(state.countdownTimer);
+    state.stopped = true;
+    document.title = "Server stopped";
+    $("app-view").hidden = true;
+    $("stopped-view").hidden = false;
+  } catch (error) {
+    if (!(error instanceof AuthError)) toast(error.message, "bad");
+    button.disabled = false;
   }
 }
 
@@ -506,6 +635,7 @@ function groupBatches(items) {
 function pickedIn(batch, unpicked) {
   const picked = batch.filter((item) => !unpicked.has(item.id));
   return {
+    picked,
     all: picked.length === batch.length,
     some: picked.length > 0,
     pending: picked.filter((item) => item.status === "pending").map((item) => item.id),
@@ -527,6 +657,11 @@ function batchCard(batch) {
   const accept = el("button", { class: "btn primary small", type: "button", "data-key": `accept:${id}` });
   const decline = el("button", { class: "btn danger small", type: "button", "data-key": `decline:${id}` });
   const zip = el("a", { class: "btn primary small", target: "_blank", rel: "noopener", "data-key": `zip:${id}` });
+  const photosOf = () => pickedIn(batch, state.unpicked).picked.filter(isPhotoOrVideo);
+  const save = el("button", {
+    class: "btn primary small", type: "button", "data-key": `photos:${id}`,
+    onclick: () => saveToPhotos(photosOf()),
+  });
   const hint = el("span", { class: "muted small", text: "Tick the files you want." });
   const boxes = [];
 
@@ -534,6 +669,9 @@ function batchCard(batch) {
     const picked = pickedIn(batch, state.unpicked);
     selectAll.checked = picked.all;
     selectAll.indeterminate = picked.some && !picked.all;
+    const savable = canSavePhotos() ? photosOf().length : 0;
+    save.hidden = savable === 0;
+    save.textContent = `Save ${savable} to Photos`;
     accept.hidden = decline.hidden = picked.pending.length === 0;
     accept.textContent = `Accept selected (${picked.pending.length})`;
     decline.textContent = `Decline selected (${picked.pending.length})`;
@@ -583,7 +721,7 @@ function batchCard(batch) {
         selectAll,
         el("span", { text: `${batch.length} files from ${batch[0].peer.name} · ${fmtBytes(size)}` }),
       ]),
-      el("div", { class: "transfer-actions" }, [accept, decline, zip, hint]),
+      el("div", { class: "transfer-actions" }, [save, accept, decline, zip, hint]),
     ]),
     el("ul", { class: "transfer-list" }, files),
   ]);
@@ -649,6 +787,13 @@ function incomingCard(item, pickBox = null) {
   if (item.message) card.append(el("div", { class: "transfer-msg", text: item.message }));
 
   const actions = el("div", { class: "transfer-actions" });
+  if (canSavePhotos() && isPhotoOrVideo(item)) {
+    const label = item.status === "pending" ? "Accept and save to Photos" : "Save to Photos";
+    actions.append(el("button", {
+      class: "btn primary small", type: "button", text: label, "data-key": `photos:${item.id}`,
+      onclick: () => saveToPhotos([item]),
+    }));
+  }
   if (item.status === "pending") {
     const acceptBtn = el("button", { class: "btn primary small", type: "button", text: "Accept", "data-key": `accept:${item.id}` });
     acceptBtn.addEventListener("click", () => act(acceptBtn, `/api/transfers/${item.id}/accept`, "Accepted"));
@@ -1045,6 +1190,11 @@ async function boot() {
     addFiles(event.target.files);
     event.target.value = "";
   });
+
+  $("stop-server").addEventListener("click", stopServer);
+  $("photos-save").addEventListener("click", sharePhotos);
+  $("photos-cancel").addEventListener("click", closePhotos);
+  $("photos-dialog").addEventListener("cancel", closePhotos); // Escape key
 
   $("send-btn").addEventListener("click", sendFiles);
   $("cancel-upload").addEventListener("click", () => {

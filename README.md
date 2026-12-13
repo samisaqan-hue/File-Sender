@@ -56,6 +56,9 @@ link. Open the host page first:
   **Accept selected** and **Download … as zip**. Unticked files stay waiting until
   you accept or decline them, or they expire.
 
+To stop the server, press **Stop server** on the host page. Closing the tab does
+not stop it.
+
 The PIN is random on every start, and old sessions are invalidated on restart.
 Pending transfers do not survive a restart. Run exactly one server process per
 storage folder (the SQLite database and cleanup loop assume a single writer).
@@ -78,6 +81,21 @@ visible. Stopping and starting creates a new PIN, as usual.
 
 Problems are written to `image-drop.log` in the project folder. If you move the
 project folder, run the command again.
+
+### Saving to Photos on an iPhone
+
+Safari normally puts downloads in the Files app. To save photos and videos to
+**Photos** instead, tap **turn it on** under *Incoming* on the iPhone. That opens
+a second, encrypted address of the same page (port 8443). The iPhone warns that
+the connection is not private, because the certificate comes from your own PC:
+tap *Show Details*, then *visit this website*. From then on:
+
+1. Tap **Accept and save to Photos**, or **Save … to Photos** for several.
+2. In the iPhone's menu, tap **Save Image**, **Save Video** or **Save … Items**.
+
+Apple does not let a website add to Photos without that last tap. Very large
+videos are better saved with **Download**, because the phone has to load the
+whole file first.
 
 ### Windows Firewall
 
@@ -114,6 +132,7 @@ variables before starting the server:
 | --- | --- | --- |
 | `IMAGEDROP_HOST` | `0.0.0.0` | Address to listen on |
 | `IMAGEDROP_PORT` | `8000` | HTTP port |
+| `IMAGEDROP_HTTPS_PORT` | `8443` | Encrypted address, needed for iPhone Photos (`0` turns it off) |
 | `IMAGEDROP_STORAGE_DIR` | `./storage` | Staging folder |
 | `IMAGEDROP_DB_PATH` | `./image-drop.db` | SQLite database |
 | `IMAGEDROP_PIN` | random 6 digits | Fixed PIN (4 to 6 digits) instead of random |
@@ -177,6 +196,7 @@ public/          index.html, styles.css, app.js
 tests/           pytest suite
 requirements.txt
 storage/         staged files (runtime)
+certs/           this PC's own certificate (runtime)
 image-drop.db    metadata (runtime)
 ```
 

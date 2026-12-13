@@ -12,6 +12,7 @@ const vm = require("node:vm");
 function load() {
   const context = vm.createContext({
     console, setTimeout, clearTimeout, setInterval, clearInterval,
+    navigator: { userAgent: "" },
     document: { addEventListener() {}, getElementById: () => null },
   });
   context.window = context;
@@ -102,7 +103,9 @@ test("batches keep their files together and respect unticked ones", () => {
   const groups = app.groupBatches(list);
   const plain = (value) => JSON.parse(JSON.stringify(value));
   assert.deepEqual(plain(groups).map((g) => g.map((i) => i.id)), [["a", "c", "d"], ["b"]]);
-  assert.deepEqual(plain(app.pickedIn(groups[0], new Set(["d"]))),
+  const { picked, ...rest } = plain(app.pickedIn(groups[0], new Set(["d"])));
+  assert.deepEqual(picked.map((i) => i.id), ["a", "c"]);
+  assert.deepEqual(rest,
     { all: false, some: true, pending: ["a"], accepted: ["c"] });
   assert.equal(app.zipUrl("1", ["a", "c"]), "/api/batches/1/zip?ids=a,c");
 });
@@ -122,4 +125,25 @@ test("joining plays its own sound, once per device", () => {
   vm.runInContext("state.incoming = incomingNow", app);
   app.room(["me", "pc", "phone", "tablet"]);
   assert.deepEqual(app.played, ["join", "join", "file after 0.8s"]);
+});
+
+test("Save to Photos is offered only where it can work", () => {
+  const app = load();
+  const iPhone = { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)" };
+  assert.ok(app.isIPhone(iPhone));
+  assert.ok(app.isIPhone({ userAgent: "Macintosh", maxTouchPoints: 5 }));
+  assert.ok(!app.isIPhone({ userAgent: "Macintosh", maxTouchPoints: 0 }));
+  assert.ok(!app.isIPhone({ userAgent: "Android" }));
+
+  const file = (mime) => ({ file: { mime } });
+  assert.ok(app.isPhotoOrVideo(file("image/heic")));
+  assert.ok(app.isPhotoOrVideo(file("video/quicktime")));
+  assert.ok(!app.isPhotoOrVideo(file("image/svg+xml")));
+  assert.ok(!app.isPhotoOrVideo(file("application/pdf")));
+
+  Object.assign(app.navigator, iPhone, { canShare: () => true });
+  app.isSecureContext = false;
+  assert.ok(!app.canSavePhotos());
+  app.isSecureContext = true;
+  assert.ok(app.canSavePhotos());
 });
