@@ -88,6 +88,18 @@ test("muted or still-blocked audio stays silent", () => {
   assert.deepEqual(blocked.played, []);
 });
 
+test("the host PC plays the sound itself while its browser is blocked", async () => {
+  const app = loadWithSound({ state: "suspended" });
+  app.asked = [];
+  vm.runInContext(`postJSON = async (path, body) => { asked.push([path, body.kind]); };
+    state.room = { can_chime: true };`, app);
+  app.receive([]);
+  app.receive([item("a")]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(JSON.parse(JSON.stringify(app.asked)), [["/api/admin/chime", "file"]]);
+  assert.deepEqual(app.played, []);
+});
+
 test("a broken audio device does not break the page", () => {
   const app = loadWithSound({ broken: true });
   app.console = { warn() {} };
@@ -144,6 +156,11 @@ test("Save to Photos is offered only where it can work", () => {
   Object.assign(app.navigator, iPhone, { canShare: () => true });
   app.isSecureContext = false;
   assert.ok(!app.canSavePhotos());
+  assert.ok(app.isSavable(file("image/heic"))); // by touching and holding
+  assert.ok(!app.isSavable(file("video/mp4")));
   app.isSecureContext = true;
   assert.ok(app.canSavePhotos());
+  assert.ok(app.isSavable(file("video/mp4")));
+  app.navigator.userAgent = "Android";
+  assert.ok(!app.isSavable(file("image/jpeg")));
 });

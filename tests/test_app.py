@@ -1176,3 +1176,38 @@ def test_certificate_is_reused_until_the_address_changes(tmp_path: Path):
     key.write_text("damaged")
     net.ensure_certificate(tmp_path, ["192.168.1.6"])
     assert cert.read_bytes() != second
+
+
+# ---------------------------------------------------------------------------
+# Sounds from the PC, and reloading outdated tabs
+# ---------------------------------------------------------------------------
+
+
+def test_only_the_host_can_make_the_pc_chime(client: TestClient, app: main.FastAPI, monkeypatch):
+    played = []
+    monkeypatch.setattr(main.sounds, "available", True)
+    monkeypatch.setattr(main.sounds, "play", played.append)
+    host, phone = join_host(client, app), join(client, app, "Phone")
+    chime = lambda device, kind: device.req("POST", "/api/admin/chime", json={"kind": kind})
+    assert host.state()["room"]["can_chime"] is True
+    assert chime(phone, "file").status_code == 403
+    assert chime(host, "siren").status_code == 422
+    assert played == []
+    assert chime(host, "file").json() == {"ok": True}
+    assert played == ["file"]
+
+
+def test_pc_chimes_are_valid_distinct_sounds():
+    import wave
+
+    join_wav, file_wav = (main.sounds.chime_wav(k) for k in ("join", "file"))
+    assert join_wav != file_wav
+    for data in (join_wav, file_wav):
+        with wave.open(io.BytesIO(data)) as sound:
+            assert 0.5 < sound.getnframes() / sound.getframerate() < 2
+            assert max(memoryview(sound.readframes(sound.getnframes())).cast("h")) > 5000
+
+
+def test_page_and_state_agree_on_the_version(client: TestClient, app: main.FastAPI):
+    version = join(client, app, "Phone").state()["version"]
+    assert version and f'data-version="{version}"' in client.get("/").text

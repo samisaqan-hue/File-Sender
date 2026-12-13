@@ -84,11 +84,13 @@ project folder, run the command again.
 
 ### Saving to Photos on an iPhone
 
-Safari normally puts downloads in the Files app. To save photos and videos to
-**Photos** instead, tap **turn it on** under *Incoming* on the iPhone. That opens
-a second, encrypted address of the same page (port 8443). The iPhone warns that
-the connection is not private, because the certificate comes from your own PC:
-tap *Show Details*, then *visit this website*. From then on:
+Safari normally puts downloads in the Files app. For photos, tap **Accept and
+save to Photos**, then touch and hold the picture and tap **Save to Photos**.
+
+Videos, and many photos at once, need a one-time step: tap **secure page** under
+*Incoming*. That opens a second, encrypted address of the same page (port 8443).
+The iPhone warns about it, because the certificate comes from your own PC: tap
+*Show Details*, scroll to the end, and tap *visit this website*. From then on:
 
 1. Tap **Accept and save to Photos**, or **Save … to Photos** for several.
 2. In the iPhone's menu, tap **Save Image**, **Save Video** or **Save … Items**.
@@ -160,8 +162,9 @@ virtual adapter), set `IMAGEDROP_ADVERTISED_HOST` to the PC's LAN IP address.
 - **Prompt never appeared on iPhone** — Safari pauses background tabs. Keep the
   page open while expecting a transfer; pending requests show up when you reopen
   it (within the 10-minute window).
-- **No sound when a file arrives** — Browsers block sound until you tap or click
-  the page once. Also check the bell button at the top, and on iPhone the
+- **No sound when a file arrives** — The host PC plays sounds without any click.
+  On other devices the browser blocks sound until you have tapped the page once
+  (joining counts). Also check the bell button at the top, and on iPhone the
   silent switch. A tab left in the background for a while may only check for new
   files once a minute, so the sound can be late.
 - **Port already in use** — The server refuses to start with a clear message.
@@ -189,6 +192,7 @@ single use, port preflight, and filename sanitization.
 ```
 main.py          FastAPI app, routes, cleanup loop
 desktop.py       tray icon app for Windows
+sounds.py        alert sounds played by the host PC
 config.py        settings + env overrides
 db.py            SQLite schema and queries
 net.py           LAN address detection, QR generation

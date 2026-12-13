@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-version="{{version}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -25,9 +25,11 @@
   <dialog id="photos-dialog" class="dlg">
     <h3>Save to Photos</h3>
     <p id="photos-status" class="muted" aria-live="polite"></p>
+    <div id="photos-view" class="photos-view"></div>
     <div class="dlg-actions">
       <button id="photos-cancel" class="btn" type="button">Cancel</button>
       <button id="photos-save" class="btn primary" type="button" hidden>Save to Photos</button>
+      <button id="photos-done" class="btn primary" type="button" hidden>Saved, remove it here</button>
     </div>
   </dialog>
 
@@ -77,8 +79,6 @@
         </button>
       </div>
     </header>
-
-    <p id="sound-hint" class="sound-hint" hidden>Tap or click anywhere to turn on sound alerts.</p>
 
     <main class="layout">
       <!-- Host panel -->
@@ -147,10 +147,11 @@
           <span id="incoming-count" class="pill subtle" hidden></span>
         </div>
         <p id="photos-setup" class="photos-setup" hidden>
-          <strong>Save straight to Photos:</strong>
-          <a id="photos-link">turn it on</a>. Your iPhone will warn that the
-          connection is not private, because this is your own PC and not a public
-          website. Tap <em>Show Details</em>, then <em>visit this website</em>.
+          <strong>Optional:</strong> save videos, or many photos at once, by
+          opening the <a id="photos-link">secure page</a>. Your iPhone will warn
+          about it, because it comes from your own PC. Tap <em>Show Details</em>,
+          scroll to the end of the text, and tap the blue words
+          <em>visit this website</em>.
         </p>
         <p id="incoming-empty" class="muted empty">Nothing waiting for you.</p>
         <ul id="incoming-list" class="transfer-list" aria-live="polite"></ul>

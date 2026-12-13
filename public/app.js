@@ -145,23 +145,37 @@ function isPhotoOrVideo(item) {
   return /^(image|video)\//.test(mime) && mime !== "image/svg+xml";
 }
 
+const isPhoto = (item) => isPhotoOrVideo(item) && /^image\//i.test(item.file.mime);
+
+/* The share sheet takes photos and videos. Without the secure page, photos can
+   still be saved by touching and holding them. */
+function isSavable(item) {
+  if (canSavePhotos()) return isPhotoOrVideo(item);
+  return isIPhone(navigator) && isPhoto(item);
+}
+
 function canSavePhotos() {
   return isIPhone(navigator) && window.isSecureContext && typeof navigator.canShare === "function";
 }
 
-const photos = { run: 0, files: [], ids: [] };
+const photos = { run: 0, files: [], ids: [], urls: [] };
 
 async function saveToPhotos(items) {
   const run = ++photos.run;
   photos.files = [];
   photos.ids = [];
   const status = $("photos-status");
-  $("photos-save").hidden = true;
+  $("photos-save").hidden = $("photos-done").hidden = true;
+  clear($("photos-view"));
   status.textContent = "Getting ready…";
   if (!$("photos-dialog").open) $("photos-dialog").showModal();
   try {
     const pending = items.filter((item) => item.status === "pending").map((item) => item.id);
     if (pending.length) await postJSON("/api/transfers/bulk", { action: "accept", ids: pending });
+    if (!canSavePhotos()) {
+      await showForHolding(items, run);
+      return;
+    }
     for (const [index, item] of items.entries()) {
       if (run !== photos.run) return;
       status.textContent = `Getting ${index + 1} of ${items.length} from the host PC…`;
@@ -187,6 +201,38 @@ async function saveToPhotos(items) {
   }
 }
 
+async function showForHolding(items, run) {
+  const view = $("photos-view");
+  for (const item of items) {
+    let src = downloadUrl(item.id, true);
+    if (!isPreviewableImage(item.file.mime)) { // such as HEIC
+      const response = await fetch(`${downloadUrl(item.id)}?keep=1`, { credentials: "same-origin" });
+      if (run !== photos.run) return;
+      if (!response.ok) continue;
+      src = URL.createObjectURL(await response.blob());
+      photos.urls.push(src);
+    }
+    if (run !== photos.run) return;
+    view.append(el("img", { src, alt: item.file.name }));
+    photos.ids.push(item.id);
+  }
+  const many = photos.ids.length > 1;
+  $("photos-status").textContent = photos.ids.length
+    ? `Touch and hold ${many ? "each" : "the"} photo, then tap "Save to Photos".`
+    : "These files are no longer available.";
+  $("photos-done").textContent = many ? "All saved" : "Saved";
+  $("photos-done").hidden = !photos.ids.length;
+}
+
+async function finishHolding() {
+  const ids = photos.ids;
+  closePhotos();
+  try {
+    await postJSON("/api/transfers/bulk", { action: "saved", ids });
+  } catch (error) { console.warn(error); }
+  refreshNow();
+}
+
 async function sharePhotos() {
   const run = photos.run;
   const { files, ids } = photos;
@@ -209,6 +255,9 @@ async function sharePhotos() {
 
 function closePhotos() {
   photos.run += 1; // stops a download that is still going
+  clear($("photos-view"));
+  photos.urls.forEach((url) => URL.revokeObjectURL(url));
+  photos.urls = [];
   photos.files = [];
   photos.ids = [];
   if ($("photos-dialog").open) $("photos-dialog").close();
@@ -342,6 +391,7 @@ function rememberName(name) {
 
 function applyState(data) {
   if (state.stopped) return; // a late answer from before the stop
+  if (pageIsOutdated(data.version)) { location.reload(); return; }
   state.me = data.me;
   state.devices = data.devices || [];
   state.incoming = data.incoming || [];
@@ -365,6 +415,15 @@ function applyState(data) {
   updateCountdowns();
   updateSendState();
   notifyRoom();
+}
+
+/* True once the server has a newer page than this tab, unless the person is in
+   the middle of something a reload would lose. */
+function pageIsOutdated(version) {
+  if (!version) return false;
+  if (!state.version) state.version = document.documentElement.dataset.version || version;
+  return state.version !== version && !state.sending && !state.selectedFiles.length
+    && !document.querySelector("dialog[open]");
 }
 
 async function poll() {
@@ -455,13 +514,17 @@ function unlockSound() {
   if (!AudioContextClass) return;
   if (!alerts.audio) {
     alerts.audio = new AudioContextClass();
-    alerts.audio.addEventListener("statechange", renderSound);
   }
   if (!soundReady()) alerts.audio.resume().catch(() => {});
 }
 
 function playChime(kind, delay = 0) {
   if (alerts.muted) return;
+  if (!soundReady() && state.room && state.room.can_chime) {
+    // This is the host PC: it can play the sound itself, no click needed.
+    setTimeout(() => postJSON("/api/admin/chime", { kind }).catch(() => {}), delay * 1000);
+    return;
+  }
   unlockSound();
   if (!alerts.audio) return;
   if (soundReady()) { scheduleChime(alerts.audio, kind, delay); return; }
@@ -496,8 +559,6 @@ function renderSound() {
   button.title = label;
   button.setAttribute("aria-label", label);
   button.setAttribute("aria-pressed", String(!alerts.muted));
-  const supported = Boolean(window.AudioContext || window.webkitAudioContext);
-  $("sound-hint").hidden = alerts.muted || !supported || soundReady();
 }
 
 function toggleSound() {
@@ -657,7 +718,7 @@ function batchCard(batch) {
   const accept = el("button", { class: "btn primary small", type: "button", "data-key": `accept:${id}` });
   const decline = el("button", { class: "btn danger small", type: "button", "data-key": `decline:${id}` });
   const zip = el("a", { class: "btn primary small", target: "_blank", rel: "noopener", "data-key": `zip:${id}` });
-  const photosOf = () => pickedIn(batch, state.unpicked).picked.filter(isPhotoOrVideo);
+  const photosOf = () => pickedIn(batch, state.unpicked).picked.filter(isSavable);
   const save = el("button", {
     class: "btn primary small", type: "button", "data-key": `photos:${id}`,
     onclick: () => saveToPhotos(photosOf()),
@@ -669,7 +730,7 @@ function batchCard(batch) {
     const picked = pickedIn(batch, state.unpicked);
     selectAll.checked = picked.all;
     selectAll.indeterminate = picked.some && !picked.all;
-    const savable = canSavePhotos() ? photosOf().length : 0;
+    const savable = photosOf().length;
     save.hidden = savable === 0;
     save.textContent = `Save ${savable} to Photos`;
     accept.hidden = decline.hidden = picked.pending.length === 0;
@@ -787,7 +848,7 @@ function incomingCard(item, pickBox = null) {
   if (item.message) card.append(el("div", { class: "transfer-msg", text: item.message }));
 
   const actions = el("div", { class: "transfer-actions" });
-  if (canSavePhotos() && isPhotoOrVideo(item)) {
+  if (isSavable(item)) {
     const label = item.status === "pending" ? "Accept and save to Photos" : "Save to Photos";
     actions.append(el("button", {
       class: "btn primary small", type: "button", text: label, "data-key": `photos:${item.id}`,
@@ -1193,6 +1254,7 @@ async function boot() {
 
   $("stop-server").addEventListener("click", stopServer);
   $("photos-save").addEventListener("click", sharePhotos);
+  $("photos-done").addEventListener("click", finishHolding);
   $("photos-cancel").addEventListener("click", closePhotos);
   $("photos-dialog").addEventListener("cancel", closePhotos); // Escape key
 

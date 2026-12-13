@@ -33,6 +33,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import net
+import sounds
 from config import Settings, load_settings
 from db import ACTIVE_STATUSES, Store
 
@@ -75,6 +76,14 @@ HTML_CSP = (
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
+
+
+def page_version() -> str:
+    """Changes whenever the web page does, so open tabs know to reload."""
+    digest = hashlib.sha256()
+    for name in ("index.html", "app.js", "styles.css"):
+        digest.update((PUBLIC_DIR / name).read_bytes())
+    return digest.hexdigest()[:12]
 
 
 def hash_token(token: str) -> str:
@@ -190,6 +199,10 @@ class HostJoinBody(BaseModel):
 
 class RenameBody(BaseModel):
     name: str = ""
+
+
+class ChimeBody(BaseModel):
+    kind: Literal["join", "file"]
 
 
 class BulkBody(BaseModel):
@@ -523,6 +536,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.store = Store(settings.db_path)
     # Set by whoever runs the server; lets the host page stop it.
     app.state.request_stop = None
+    app.state.page_version = page_version()
 
     # -- middleware -------------------------------------------------------
 
@@ -599,9 +613,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # -- pages ------------------------------------------------------------
 
     @app.get("/", include_in_schema=False)
-    def index() -> FileResponse:
-        return FileResponse(
-            PUBLIC_DIR / "index.html",
+    def index(request: Request) -> Response:
+        page = (PUBLIC_DIR / "index.html").read_text(encoding="utf-8")
+        return Response(
+            page.replace("{{version}}", request.app.state.page_version),
             media_type="text/html",
             headers={"Cache-Control": "no-store"},
         )
@@ -789,6 +804,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "server_now": now,
             "transfer_timeout": settings.transfer_timeout,
             "https_port": app_state.https_port,
+            "version": app_state.page_version,
         }
         if device.get("is_host"):
             payload["room"] = {
@@ -796,6 +812,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "url": f"http://{app_state.advertised_host or '127.0.0.1'}:{settings.port}",
                 "qr": "/api/qr",
                 "can_stop": app_state.request_stop is not None,
+                "can_chime": sounds.available,
             }
         return payload
 
@@ -1384,6 +1401,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request, device: dict = Depends(require_host)
     ) -> dict:
         return cleanup_once(request.app)
+
+    @app.post("/api/admin/chime")
+    def admin_chime(body: ChimeBody, device: dict = Depends(require_host)) -> dict:
+        """Play an alert on the PC itself, for when its browser is not allowed to."""
+        if not sounds.available:
+            raise HTTPException(status_code=409, detail="Not supported on this PC")
+        try:
+            sounds.play(body.kind)
+        except RuntimeError:  # no sound device
+            return {"ok": False}
+        return {"ok": True}
 
     @app.post("/api/admin/stop")
     def admin_stop(request: Request, device: dict = Depends(require_host)) -> dict:

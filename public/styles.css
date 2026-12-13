@@ -139,12 +139,6 @@ p { margin: 0; }
 .pill.bad { color: var(--bad); border-color: rgba(241, 109, 109, 0.4); }
 .pill.bad::before { background: var(--bad); }
 
-.sound-hint {
-  padding: 0.5rem 1rem; text-align: center; font-size: 0.85rem;
-  color: var(--warn); background: var(--bg-soft);
-  border-bottom: 1px solid var(--line);
-}
-
 /* -- forms --------------------------------------------------------------- */
 
 .field { display: grid; gap: 0.35rem; }
@@ -309,6 +303,9 @@ video.thumb { background: #000; }
 }
 .photos-setup a { color: var(--accent); }
 #photos-dialog h3 { margin-bottom: 0.6rem; }
+.photos-view { display: grid; gap: 0.7rem; max-height: 60vh; overflow-y: auto; }
+.photos-view:not(:empty) { margin-top: 0.8rem; }
+.photos-view img { width: 100%; border-radius: 10px; -webkit-touch-callout: default; }
 #photos-dialog .dlg-actions { margin-top: 1rem; }
 .batch-bar { display: grid; gap: 0.6rem; }
 .batch-all {
