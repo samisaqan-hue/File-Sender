@@ -51,6 +51,8 @@ function loadWithSound({ state = "running", broken = false } = {}) {
     }
     addEventListener() {}
     resume() { return new Promise(() => {}); }
+    createBuffer() {}
+    createBufferSource() { return { connect() {}, start() {} }; }
   };
   vm.runInContext("scheduleChime = (audio, kind, delay) => { played.push(delay ? `${kind} after ${delay}s` : kind); }; toast = () => {};", app);
   app.receive = (list) => {

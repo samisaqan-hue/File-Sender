@@ -218,13 +218,14 @@ async function showForHolding(items, run) {
   }
   const many = photos.ids.length > 1;
   $("photos-status").textContent = photos.ids.length
-    ? `Touch and hold ${many ? "each" : "the"} photo, then tap "Save to Photos".`
+    ? `Not saved yet. Press and hold ${many ? "each photo" : "the photo"} below until a menu appears, then tap "Save to Photos".`
     : "These files are no longer available.";
-  $("photos-done").textContent = many ? "All saved" : "Saved";
   $("photos-done").hidden = !photos.ids.length;
 }
 
 async function finishHolding() {
+  if (!window.confirm(
+    "Did you see it in your Photos app? The copy on the host PC will be deleted now.")) return;
   const ids = photos.ids;
   closePhotos();
   try {
@@ -513,9 +514,18 @@ function unlockSound() {
   const AudioContextClass = window.AudioContext || window.webkitAudioContext;
   if (!AudioContextClass) return;
   if (!alerts.audio) {
+    // Without this, an iPhone treats the alert as a ringtone and the silent
+    // switch mutes it.
+    if (navigator.audioSession) navigator.audioSession.type = "playback";
     alerts.audio = new AudioContextClass();
   }
-  if (!soundReady()) alerts.audio.resume().catch(() => {});
+  if (soundReady()) return;
+  alerts.audio.resume().catch(() => {});
+  // Some iPhones only unlock once something has actually played during a tap.
+  const silence = alerts.audio.createBufferSource();
+  silence.buffer = alerts.audio.createBuffer(1, 1, 22050);
+  silence.connect(alerts.audio.destination);
+  silence.start();
 }
 
 function playChime(kind, delay = 0) {
@@ -571,7 +581,7 @@ function toggleSound() {
 function initSound() {
   try { alerts.muted = localStorage.getItem("imagedrop.muted") === "1"; } catch (_) { /* ignore */ }
   $("sound-btn").addEventListener("click", toggleSound);
-  for (const type of ["click", "keydown", "touchend"]) {
+  for (const type of ["click", "keydown", "touchend", "pointerup"]) {
     document.addEventListener(type, unlockSound, { capture: true, passive: true });
   }
   renderSound();
@@ -719,6 +729,10 @@ function batchCard(batch) {
   const decline = el("button", { class: "btn danger small", type: "button", "data-key": `decline:${id}` });
   const zip = el("a", { class: "btn primary small", target: "_blank", rel: "noopener", "data-key": `zip:${id}` });
   const photosOf = () => pickedIn(batch, state.unpicked).picked.filter(isSavable);
+  // Photos that can go to Photos are accepted by that button instead.
+  const toAccept = () => pickedIn(batch, state.unpicked).picked
+    .filter((item) => item.status === "pending" && !isSavable(item))
+    .map((item) => item.id);
   const save = el("button", {
     class: "btn primary small", type: "button", "data-key": `photos:${id}`,
     onclick: () => saveToPhotos(photosOf()),
@@ -733,8 +747,11 @@ function batchCard(batch) {
     const savable = photosOf().length;
     save.hidden = savable === 0;
     save.textContent = `Save ${savable} to Photos`;
-    accept.hidden = decline.hidden = picked.pending.length === 0;
-    accept.textContent = `Accept selected (${picked.pending.length})`;
+    const others = toAccept().length;
+    accept.hidden = others === 0;
+    decline.hidden = picked.pending.length === 0;
+    accept.textContent = others === picked.pending.length
+      ? `Accept selected (${others})` : `Accept other files (${others})`;
     decline.textContent = `Decline selected (${picked.pending.length})`;
     // One file has its own Download button already.
     zip.hidden = picked.accepted.length < 2;
@@ -761,7 +778,7 @@ function batchCard(batch) {
     refresh();
   });
   accept.addEventListener("click", () =>
-    actBulk(accept, "accept", pickedIn(batch, state.unpicked).pending));
+    actBulk(accept, "accept", toAccept()));
   decline.addEventListener("click", () =>
     actBulk(decline, "decline", pickedIn(batch, state.unpicked).pending));
 
@@ -849,9 +866,8 @@ function incomingCard(item, pickBox = null) {
 
   const actions = el("div", { class: "transfer-actions" });
   if (isSavable(item)) {
-    const label = item.status === "pending" ? "Accept and save to Photos" : "Save to Photos";
     actions.append(el("button", {
-      class: "btn primary small", type: "button", text: label, "data-key": `photos:${item.id}`,
+      class: "btn primary small", type: "button", text: "Save to Photos", "data-key": `photos:${item.id}`,
       onclick: () => saveToPhotos([item]),
     }));
   }
@@ -863,11 +879,13 @@ function incomingCard(item, pickBox = null) {
       act(declineBtn, `/api/transfers/${item.id}/decline`, "Declined",
         "Decline this transfer? The sender will be told and the file will be deleted.")
     );
-    actions.append(acceptBtn, declineBtn);
+    // Where a photo can go to Photos, that button accepts it too.
+    if (!isSavable(item)) actions.append(acceptBtn);
+    actions.append(declineBtn);
   } else if (item.status === "accepted") {
     actions.append(el("a", {
       class: "btn primary small", href: downloadUrl(item.id),
-      target: "_blank", rel: "noopener", text: "Download",
+      target: "_blank", rel: "noopener", text: isIPhone(navigator) ? "Save to Files" : "Download",
     }));
   }
 
@@ -1277,7 +1295,10 @@ async function boot() {
 
   document.addEventListener("visibilitychange", () => {
     // Not on the join screen: a 401 there would wipe its message and focus.
-    if (!document.hidden && !$("app-view").hidden) refreshNow();
+    if (document.hidden) return;
+    // iPhones pause audio when the screen locks; pick it up again.
+    if (alerts.audio && !soundReady()) alerts.audio.resume().catch(() => {});
+    if (!$("app-view").hidden) refreshNow();
   });
 
 }
